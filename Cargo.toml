@@ -1,0 +1,22 @@
+[package]
+name = "padel-ar"
+version = "0.1.0"
+edition = "2021"
+description = "Padel em realidade aumentada: webcam + raquete de pingue-pongue"
+
+[dependencies]
+macroquad = { version = "0.4", features = ["audio"] }
+nokhwa = { version = "0.10", default-features = false, features = ["input-native"] }
+tract-onnx = "0.23"
+zune-jpeg = "0.5"
+
+[profile.release]
+opt-level = 3
+lto = "off"
+codegen-units = 16
+panic = "unwind"
+strip = true
+
+# Mesmo em debug, as dependências (IA, JPEG) precisam ser rápidas.
+[profile.dev.package."*"]
+opt-level = 3
