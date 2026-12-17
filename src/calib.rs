@@ -15,6 +15,7 @@ pub struct Calibration {
     step: Step,
     hold: f32,
     since: f64,
+    opened: f64,
     /// O círculo já foi visto sem a raquete? Evita aprender a cor da parede.
     cleared: bool,
     hint: String,
@@ -36,7 +37,7 @@ fn target(b: &Body, right: bool, aspect: f32) -> (Vec2, f32) {
 impl Calibration {
     pub fn new() -> Self {
         Calibration {
-            step: Step::Body, hold: 0.0, since: vision::now(), cleared: false, hint: String::new(),
+            step: Step::Body, hold: 0.0, since: vision::now(), opened: vision::now(), cleared: false, hint: String::new(),
             warn: None, swings: 0, flash: 0.0, seen: 0, best: None,
         }
     }
@@ -205,7 +206,10 @@ impl Calibration {
         };
         let big = self.step == Step::Ready;
         ui.text(foot, w * 0.5, y + ph + 84.0 * k, if big { 26.0 } else { 20.0 }, 0.5, if big { BLUE } else { SOFT });
-        if let Some(e) = &self.warn {
+        let fps = v.shared.track.lock().unwrap().stats.cam_fps;
+        let dark = (vision::now() - self.opened > 4.0 && fps < 24.0)
+            .then(|| format!("Pouca luz: a câmera caiu para {fps:.0} fps. Acenda uma luz em você para reduzir o atraso"));
+        if let Some(e) = dark.as_ref().or(self.warn.as_ref()) {
             ui.text(e, w * 0.5, y + ph + 112.0 * k, 19.0, 0.5, ORANGE);
         }
     }

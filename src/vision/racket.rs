@@ -62,6 +62,14 @@ impl ColorModel {
         (0.55..1.9).contains(&proj) && (c - self.d * proj).length_squared() < 0.0036
     }
 
+    /// Quanto da cor da raquete há no pixel: 0 = nada, 1 = igual. Matiz errado = 0.
+    #[inline]
+    fn amount(&self, p: &[u8]) -> f32 {
+        let Some(c) = chroma(p) else { return 0.0 };
+        let proj = c.dot(self.d) / self.len2;
+        if (c - self.d * proj).length_squared() < 0.0036 { proj } else { 0.0 }
+    }
+
     /// Fração da imagem que tem a cor da raquete (avisa sobre roupa/parede iguais).
     pub fn coverage(&self, f: &Frame) -> f32 {
         let n = f.rgb.chunks_exact(3).filter(|p| chroma(p).is_some_and(|c| self.matches_c(c))).count();
@@ -70,24 +78,42 @@ impl ColorModel {
 }
 
 const CELL: usize = 8;
+/// Nenhum braço passa disto, em troncos por segundo (~20 m/s).
+pub const MAX_SPEED: f32 = 40.0;
 
 #[derive(Default)]
 pub struct RacketTracker {
     last: Option<RacketObs>,
     cells: Vec<u16>,
     mask: Vec<bool>,
+    prev: Vec<u8>,
 }
 
 impl RacketTracker {
     pub fn update(&mut self, f: &Frame, body: Option<&Body>, cal: &Calib) -> Option<RacketObs> {
-        let wrist = body.and_then(|b| forearm_tip(b, cal.right_handed));
+        let wrist = body.and_then(|b| {
+            let w = if cal.right_handed { R_WRIST } else { L_WRIST };
+            let age = (f.t - b.t).clamp(0.0, 0.10) as f32;
+            Some(forearm_tip(b, cal.right_handed)? + b.j[w].v * age * 0.8)
+        });
         let scale = body.map_or(cal.scale, |b| b.scale());
-        let found = cal.color.and_then(|m| self.blob(f, &m, wrist, scale));
+        let found = cal.color.and_then(|m| {
+            let sharp = self.blob(f, &m, wrist, scale, false);
+            // Um salto impossível é outro objeto da mesma cor: o borrão tem prioridade.
+            let near = |p: &Vec2| {
+                self.last.filter(|l| l.by_color && f.t - l.t < 0.2).is_none_or(|l| p.distance(l.p) < scale * MAX_SPEED * (f.t - l.t) as f32)
+            };
+            if sharp.as_ref().is_some_and(near) {
+                return sharp;
+            }
+            self.blob(f, &m, wrist, scale, true).or(sharp)
+        });
+        self.prev.clone_from(&f.rgb);
         let (p, by_color) = match (found, wrist) {
             (Some(p), _) => (p, true),
             (None, Some(w)) => {
                 // Um ou dois quadros sem cor: confia na inércia, não pula pro pulso.
-                if let Some(l) = self.last.filter(|l| l.by_color && f.t - l.t < 0.10) {
+                if let Some(l) = self.last.filter(|l| l.by_color && f.t - l.t < 0.13) {
                     return Some(l);
                 }
                 (w, false)
@@ -104,7 +130,7 @@ impl RacketTracker {
                     return Some(l); // pose ainda não trouxe dado novo
                 }
                 let raw = (p - l.p) / (f.t - l.t) as f32;
-                l.v.lerp(raw, 0.7)
+                if raw.length() > scale * MAX_SPEED { Vec2::ZERO } else { l.v.lerp(raw, 0.75) }
             }
             _ => Vec2::ZERO,
         };
@@ -112,7 +138,13 @@ impl RacketTracker {
         self.last
     }
 
-    fn blob(&mut self, f: &Frame, m: &ColorModel, wrist: Option<Vec2>, scale: f32) -> Option<Vec2> {
+    /// `blur`: segunda chance para golpe rápido. O borrão dilui a cor no fundo, então
+    /// aceita cor fraca, mas só onde ela ACABOU de aparecer. Pele e objetos parados
+    /// da mesma cor ficam de fora.
+    fn blob(&mut self, f: &Frame, m: &ColorModel, wrist: Option<Vec2>, scale: f32, blur: bool) -> Option<Vec2> {
+        if blur && (self.prev.len() != f.rgb.len() || (wrist.is_none() && self.last.is_none())) {
+            return None;
+        }
         let (cw, ch) = (f.w.div_ceil(CELL), f.h.div_ceil(CELL));
         self.cells.clear();
         self.cells.resize(cw * ch, 0);
@@ -124,10 +156,16 @@ impl RacketTracker {
                 // Descarta cinza com inteiros antes de fazer contas em ponto flutuante.
                 let mx = px[0].max(px[1]).max(px[2]);
                 let mn = px[0].min(px[1]).min(px[2]);
-                if mx - mn < 18 {
+                if mx - mn < if blur { 12 } else { 18 } {
                     continue;
                 }
-                if chroma(px).is_some_and(|c| m.matches_c(c)) {
+                let hit = if blur {
+                    let a = m.amount(px);
+                    a > 0.20 && a - m.amount(&self.prev[(y * f.w + x) * 3..]) > 0.14
+                } else {
+                    chroma(px).is_some_and(|c| m.matches_c(c))
+                };
+                if hit {
                     self.cells[(y / CELL) * cw + x / CELL] += 1;
                     self.mask[y * f.w + x] = true;
                 }
@@ -137,7 +175,11 @@ impl RacketTracker {
         let pred = self
             .last
             .filter(|l| l.by_color && f.t - l.t < 0.25)
+            // Preso num objeto longe da mão? Esquece a previsão e volta para a mão.
+            .filter(|l| wrist.is_none_or(|w| w.distance(l.p) < scale * 2.6))
             .map(|l| l.p + l.v * (f.t - l.t) as f32);
+        // Borrão é largo: a janela de busca acompanha.
+        let wide = if blur { 2.0 } else { 1.0 };
         let h = f.h as f32;
         let mut best = (0.0f32, Vec2::ZERO);
         for cy in 0..ch {
@@ -155,10 +197,13 @@ impl RacketTracker {
                 let near = |q: Vec2, r: f32| (-(c - q).length_squared() / (r * r)).exp();
                 let mut s = n as f32;
                 if let Some(q) = pred {
-                    s *= 0.15 + near(q, scale);
+                    s *= 0.15 + near(q, scale * wide);
                 }
                 if let Some(q) = wrist {
-                    s *= 0.10 + near(q, scale * 1.6);
+                    if c.distance(q) > scale * 2.6 {
+                        continue; // ninguém tem braço desse tamanho
+                    }
+                    s *= 0.02 + near(q, scale * 1.6 * wide);
                 }
                 if s > best.0 {
                     best = (s, c);
@@ -169,7 +214,7 @@ impl RacketTracker {
             return None;
         }
         // Centroide fino: três passos de mean-shift na máscara.
-        let r = (scale * 0.35).clamp(0.04, 0.14) * h;
+        let r = (scale * 0.35 * wide).clamp(0.04, 0.22) * h;
         let mut c = best.1 * h;
         let mut count = 0u32;
         for _ in 0..3 {
@@ -189,7 +234,22 @@ impl RacketTracker {
             }
             c = vec2(sx as f32, sy as f32) / count as f32;
         }
-        (count >= 14).then_some(c / h)
+        // "Chegou" longe de onde estava, mas já existia ali no quadro anterior?
+        // Então é um objeto parado da mesma cor, não a raquete.
+        let far = self.last.is_some_and(|l| l.by_color && f.t - l.t < 0.2 && l.p.distance(c / h) > scale * 0.7);
+        if far && !blur && self.prev.len() == f.rgb.len() {
+            let mut still = 0;
+            for y in (c.y - r).max(0.0) as usize..((c.y + r) as usize + 1).min(f.h) {
+                for x in (c.x - r).max(0.0) as usize..((c.x + r) as usize + 1).min(f.w) {
+                    let i = y * f.w + x;
+                    still += (self.mask[i] && m.amount(&self.prev[i * 3..]) > 0.5) as u32;
+                }
+            }
+            if still * 10 > count * 6 {
+                return None;
+            }
+        }
+        (count >= if blur { 24 } else { 14 }).then_some(c / h)
     }
 }
 

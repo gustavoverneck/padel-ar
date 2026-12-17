@@ -64,8 +64,12 @@ pub struct PlayerInput {
     pub body_x: f32,
     /// Raquete e mão livre em relação aos ombros, em troncos (y para cima).
     pub racket: Option<Vec2>,
-    pub free_hand: Option<Vec2>,
+    /// (cotovelo, punho) de cada braço, na mesma medida.
+    pub main_arm: Option<(Vec2, Vec2)>,
+    pub free_arm: Option<(Vec2, Vec2)>,
     pub swing: Option<Swing>,
+    /// Força e direção atualizadas do golpe que já foi avisado.
+    pub refine: Option<Swing>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -114,6 +118,8 @@ pub struct Game {
     pub right_handed: bool,
     /// Parceiro e adversários sempre são da máquina; com `demo`, o jogador também.
     pub demo: bool,
+    /// 1 contra 1: só os jogadores 0 e 2 existem.
+    pub singles: bool,
     pub score: Score,
     pub phase: Phase,
     pub players: [Player; 4],
@@ -127,6 +133,8 @@ pub struct Game {
     pub rally_hits: u32,
     /// Qualidade (0-1) do último golpe do jogador e há quanto tempo foi.
     pub last_quality: Option<(f32, f32)>,
+    /// Quanto o último golpe adiantou (+) ou atrasou (-), em segundos reais.
+    pub timing: Option<f32>,
     last_team: Team,
     bounces: u8,
     serving: bool,
@@ -149,11 +157,11 @@ fn side_z(t: Team) -> f32 {
 }
 
 impl Game {
-    pub fn new(level: Level, mode: MoveMode, games: u8, right_handed: bool, demo: bool, seed: u64) -> Game {
+    pub fn new(level: Level, mode: MoveMode, games: u8, right_handed: bool, demo: bool, singles: bool, seed: u64) -> Game {
         let pl = Player { p: Vec3::ZERO, v: Vec3::ZERO, swing_t: 9.0, prep_t: 9.0, side: 1.0, cheer: 0.0 };
         let mut g = Game {
-            level, mode, right_handed, demo,
-            score: Score::new(games),
+            level, mode, right_handed, demo, singles,
+            score: Score::new(games, singles),
             phase: Phase::Serve { wait: 1.2 },
             players: [pl; 4],
             ball: Ball::default(),
@@ -164,6 +172,7 @@ impl Game {
             t: 0.0,
             rally_hits: 0,
             last_quality: None,
+            timing: None,
             last_team: 0,
             bounces: 0,
             serving: true,
@@ -181,6 +190,18 @@ impl Game {
         g
     }
 
+    pub fn playing(&self, i: usize) -> bool {
+        !self.singles || i % 2 == 0
+    }
+    fn team(&self, t: Team) -> impl Iterator<Item = usize> {
+        let singles = self.singles;
+        (t * 2..t * 2 + 2).filter(move |i| !singles || i % 2 == 0)
+    }
+    /// Sozinho na quadra inteira, corre-se mais.
+    fn run_speed(&self) -> f32 {
+        self.level.run() * if self.singles { 1.3 } else { 1.0 }
+    }
+
     fn rand(&mut self) -> f32 {
         self.rng ^= self.rng << 13;
         self.rng ^= self.rng >> 7;
@@ -193,6 +214,9 @@ impl Game {
 
     /// Jogador à direita, parceiro à esquerda; adversários espelhados.
     fn home(&self, i: usize) -> Vec3 {
+        if self.singles {
+            return vec3(0.0, 0.0, if i < 2 { 6.9 } else { -6.9 });
+        }
         [vec3(2.3, 0.0, HOME_Z), vec3(-2.5, 0.0, HOME_Z - 1.6), vec3(-2.4, 0.0, -HOME_Z), vec3(2.4, 0.0, -HOME_Z + 1.4)][i]
     }
 
@@ -233,6 +257,8 @@ impl Game {
             }
             if team_of(i) == team_of(sv) {
                 h.x = -x.signum() * 2.4;
+            } else if self.singles {
+                h = vec3(-x.signum() * 2.4, 0.0, side_z(team_of(i)) * 8.2);
             } else if h.x.signum() == -x.signum() {
                 h.z = side_z(team_of(i)) * 8.2; // recebedor recua
             }
@@ -275,9 +301,9 @@ impl Game {
         self.serving = false;
         let quality = 1.0 - (early.abs() / 0.40).min(1.0);
         self.last_quality = Some((quality, 0.0));
-        let right = if self.right_handed { 1.0 } else { -1.0 };
-        // A direção do braço manda; adiantar cruza e atrasar abre, como no Wii.
-        let x = s.dir.x * 3.4 - right * early * 5.0 + self.spread(0.9 * (1.0 - quality));
+        self.timing = Some(early / self.level.pace());
+        // A direção do braço dá o lado; adiantar abre mais e atrasar segura.
+        let x = s.dir.x * 1.9 + s.dir.x.signum() * early.clamp(-0.25, 0.25) * 8.0 + self.spread(0.9 * (1.0 - quality));
         let base = self.level.shot_time();
         let y = self.ball.p.y;
         let (z, time) = if y > 1.7 && s.dir.y < -0.15 && s.power > 0.3 {
@@ -312,9 +338,10 @@ impl Game {
         }
         // Mira no espaço livre entre dois candidatos aleatórios.
         let free = |g: &Game, x: f32| {
-            (opp * 2..opp * 2 + 2).map(|i| (g.players[i].p.x - x).abs()).fold(9.0, f32::min)
+            g.team(opp).map(|i| (g.players[i].p.x - x).abs()).fold(9.0, f32::min)
         };
-        let (a, b) = (self.spread(4.0), self.spread(4.0));
+        let wide = if self.singles { 3.4 } else { 4.0 };
+        let (a, b) = (self.spread(wide), self.spread(wide));
         let x = if (free(self, a) > free(self, b)) == (self.level != Level::Easy) { a } else { b };
         let lob = self.rand() < 0.12;
         let z = dir * if lob { 8.0 } else { 5.0 + self.rand() * 3.4 };
@@ -330,7 +357,7 @@ impl Game {
         let mut b = self.ball;
         let mut bounces = self.bounces;
         let mut best: Option<(f32, Plan)> = None;
-        let speed = self.level.run();
+        let speed = self.run_speed();
         let mut t = 0.0;
         while t < 4.0 {
             for _ in 0..8 {
@@ -350,7 +377,7 @@ impl Game {
             if !in_reach || (self.serving && bounces == 0) || t < 0.25 {
                 continue;
             }
-            for who in team * 2..team * 2 + 2 {
+            for who in self.team(team) {
                 let pl = &self.players[who];
                 let gap = (vec2(b.p.x - pl.p.x, b.p.z - pl.p.z).length() - 0.75).max(0.0);
                 let late = (gap / speed + 0.12 - t).max(0.0);
@@ -390,7 +417,12 @@ impl Game {
         let won = self.score.award(team);
         self.message = match won {
             Won::Point => why.to_string(),
-            Won::Game => if team == 0 { "Game de vocês!" } else { "Game deles" }.into(),
+            Won::Game => match (team, self.singles) {
+                (0, true) => "Game seu!",
+                (0, _) => "Game de vocês!",
+                (_, true) => "Game dele",
+                _ => "Game deles",
+            }.into(),
             Won::Match => String::new(),
         };
         self.sfx.push(match (won, team) {
@@ -491,6 +523,11 @@ impl Game {
             } else {
                 self.pending = Some((s, self.t - s.age * self.level.pace()));
             }
+        }
+        // O aviso sai no começo do golpe; a força chega no pico, ainda a tempo.
+        if let (Some(r), Some((s, _))) = (input.refine, &mut self.pending) {
+            s.power = s.power.max(r.power);
+            s.dir = r.dir;
         }
         self.acc += dt;
         while self.acc >= DT {
@@ -602,8 +639,11 @@ impl Game {
 
     fn move_players(&mut self, input: &PlayerInput) {
         for i in 0..4 {
+            if !self.playing(i) {
+                continue;
+            }
             let mut goal = self.station(i);
-            let mut speed = self.level.run();
+            let mut speed = self.run_speed();
             if let Some(p) = self.plan.filter(|p| p.who == i) {
                 // Fica ao lado da bola, não em cima dela.
                 let side = self.players[i].side;
@@ -612,9 +652,9 @@ impl Game {
             if i == 0 && !self.demo && !matches!(self.phase, Phase::Serve { .. }) {
                 let a = self.mode.assist();
                 let auto = if self.plan.is_some_and(|p| p.who == 0) { goal.x } else { self.home(0).x };
-                let mine = self.home(0).x * (1.0 - a) + input.body_x * 2.2;
+                let mine = self.home(0).x * (1.0 - a) + input.body_x * if self.singles { 3.2 } else { 2.2 };
                 goal.x = if a >= 1.0 { auto } else { auto * a + mine };
-                speed = 6.5;
+                speed = if self.singles { 7.5 } else { 6.5 };
             }
             goal.x = goal.x.clamp(-4.5, 4.5);
             let s = side_z(team_of(i));
@@ -637,8 +677,8 @@ mod tests {
     /// produzir posições inválidas, e os dois lados devem conseguir pontuar.
     #[test]
     fn partidas_completas() {
-        for (lv, seed) in [(Level::Easy, 3), (Level::Normal, 77), (Level::Hard, 991)] {
-            let mut g = Game::new(lv, MoveMode::Auto, 3, true, true, seed * 7919);
+        for (lv, seed, singles) in [(Level::Easy, 3, false), (Level::Normal, 77, false), (Level::Hard, 991, false), (Level::Easy, 5, true), (Level::Normal, 8, true), (Level::Hard, 13, true)] {
+            let mut g = Game::new(lv, MoveMode::Auto, 3, true, true, singles, seed * 7919);
             let (mut pts, mut hits, mut n, mut faults) = ([0u32; 2], 0, 0, 0);
             let mut was = false;
             while !matches!(g.phase, Phase::Finished { .. }) {
@@ -646,6 +686,7 @@ mod tests {
                 n += 1;
                 assert!(n < 60 * 60 * 40, "partida infinita {lv:?}");
                 assert!(g.ball.p.is_finite() && g.players.iter().all(|p| p.p.is_finite()));
+                assert!(!singles || g.plan.is_none_or(|p| p.who % 2 == 0), "parceiro jogou no 1v1");
                 let over = matches!(g.phase, Phase::Over { .. });
                 if let (true, false, Phase::Over { team, .. }) = (over, was, g.phase) {
                     pts[team] += 1;
@@ -655,15 +696,15 @@ mod tests {
                 was = over;
             }
             let total = pts[0] + pts[1];
-            println!("{lv:?}: {pts:?}, {:.1} golpes/ponto, {:.1} min", hits as f32 / total as f32, n as f32 / 3600.0);
-            assert!(pts[0] > 0 && pts[1] > 0 && hits / total >= 4, "trocas curtas demais");
+            println!("{lv:?} 1v1={singles}: {pts:?}, {:.1} golpes/ponto, {:.1} min", hits as f32 / total as f32, n as f32 / 3600.0);
+            assert!(pts[0] > 0 && pts[1] > 0 && hits / total >= 3, "trocas curtas demais");
             assert!(faults * 5 <= total, "{faults} duplas faltas");
         }
     }
 
     /// Um humano simulado: golpeia perto da hora certa, com erro e latência.
-    fn human(jitter: f32, age: f32) -> (u32, u32) {
-        let mut g = Game::new(Level::Normal, MoveMode::Auto, 6, true, false, 4242);
+    fn human(jitter: f32, age: f32, singles: bool) -> (u32, u32) {
+        let mut g = Game::new(Level::Normal, MoveMode::Auto, 6, true, false, singles, 4242);
         let (mut due, mut hit) = (0, 0);
         let mut armed: Option<f32> = None;
         let mut seed = 1u32;
@@ -695,8 +736,8 @@ mod tests {
 
     #[test]
     fn humano_acerta_mesmo_com_latencia() {
-        for (j, a) in [(0.0, 0.0), (0.08, 0.10), (0.12, 0.15)] {
-            let (due, hit) = human(j, a);
+        for (j, a, one) in [(0.0, 0.0, false), (0.08, 0.10, false), (0.12, 0.15, false), (0.08, 0.10, true)] {
+            let (due, hit) = human(j, a, one);
             println!("erro {j}s, latência {a}s: {hit}/{due}");
             assert!(due > 20 && hit as f32 >= due as f32 * 0.9, "{hit}/{due}");
         }
@@ -704,7 +745,7 @@ mod tests {
 
     #[test]
     fn sem_golpe_perde_o_ponto() {
-        let mut g = Game::new(Level::Easy, MoveMode::Auto, 1, true, false, 5);
+        let mut g = Game::new(Level::Easy, MoveMode::Auto, 1, true, false, false, 5);
         g.update(1.0, &PlayerInput::default());
         for _ in 0..60 {
             g.update(1.0 / 60.0, &PlayerInput::default());

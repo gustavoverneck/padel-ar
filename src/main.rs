@@ -14,7 +14,7 @@ use macroquad::prelude::*;
 use render::ui::{rounded, u, Ui, BLUE, GREEN, INK, ORANGE, SOFT};
 use render::Scene;
 use std::time::Duration;
-use vision::{Source, SwingDetector, Vision};
+use vision::{Source, Vision};
 
 struct Args {
     camera: u32,
@@ -80,6 +80,9 @@ struct Settings {
     camera: u32,
     /// Atraso que não dá para medir por dentro: exposição da webcam + projetor.
     lag_ms: f32,
+    /// Ajusta `lag_ms` sozinho pelos golpes; desliga quando o jogador mexe.
+    auto_lag: bool,
+    singles: bool,
 }
 
 /// Reduz a resolução interna se o PC não mantiver a fluidez, e devolve quando sobra.
@@ -126,36 +129,31 @@ impl Quality {
 }
 
 /// Traduz a visão para a entrada do jogo. Feito no último instante antes de simular.
-fn camera_input(v: &Vision, lag_ms: f32) -> (PlayerInput, bool) {
+fn camera_input(v: &Vision, lag_ms: f32, last_id: &mut u32) -> (PlayerInput, bool) {
     let mut t = v.shared.track.lock().unwrap();
     let cal = *v.shared.calib.lock().unwrap();
     let now = vision::now();
     let mut i = PlayerInput::default();
     let mut up = false;
     if let Some(b) = t.body {
-        let (sh, s) = (b.shoulders(), b.scale());
-        i.body_x = (sh.x - cal.center_x) / cal.scale * 0.5;
-        if let Some(r) = t.racket.filter(|r| now - r.t < 0.4) {
-            // Adianta a raquete pela velocidade para esconder o atraso da câmera.
-            let ahead = ((now - r.t) as f32 + 0.02).min(0.06);
-            let p = (r.p + r.v * ahead - sh) / s;
-            i.racket = Some(vec2(p.x, -p.y));
-            up = raised(&b, r.p);
-        }
-        let w = if cal.right_handed { vision::L_WRIST } else { vision::R_WRIST };
-        if b.ok(w) {
-            let p = (b.j[w].p - sh) / s;
-            i.free_hand = Some(vec2(p.x, -p.y));
-        }
+        let ahead = b.j[vision::L_SHOULDER].v.x + b.j[vision::R_SHOULDER].v.x;
+        let x = b.shoulders().x + ahead * 0.5 * ((now - b.t) as f32).clamp(0.0, 0.1) * 0.7;
+        i.body_x = (x - cal.center_x) / cal.scale * 0.5;
+        let a = vision::arms_at(&t, cal.right_handed, now);
+        (i.racket, i.main_arm, i.free_arm) = (a.racket, a.main, a.free);
+        up = t.racket.is_some_and(|r| now - r.t < 0.4 && raised(&b, r.p));
     }
+    let soft = vision::swing::SwingDetector::SOFT;
+    let swing = |s: vision::SwingEvent| Swing {
+        age: ((now - s.t) as f32 + lag_ms / 1000.0).min(0.35),
+        dir: s.dir,
+        power: ((s.speed - soft) / (19.0 - soft)).clamp(0.0, 1.0),
+    };
     if let Some(s) = t.swings.drain(..).last() {
-        let top = 15.0;
-        i.swing = Some(Swing {
-            age: ((now - s.t) as f32 + lag_ms / 1000.0).min(0.35),
-            dir: s.dir,
-            power: ((s.speed - SwingDetector::THRESHOLD) / (top - SwingDetector::THRESHOLD)).clamp(0.0, 1.0),
-        });
+        *last_id = s.id;
+        i.swing = Some(swing(s));
     }
+    i.refine = t.swing_live.filter(|s| s.id == *last_id).map(swing);
     (i, up)
 }
 
@@ -169,14 +167,14 @@ fn mouse_input(prev: &mut Vec2) -> PlayerInput {
     PlayerInput {
         body_x: q.x * 1.6,
         racket: Some(vec2(q.x * 1.6 + 0.3, q.y * 1.6)),
-        free_hand: None,
         swing: hit.then(|| Swing { age: 0.0, dir: (d * 6.0 + vec2(q.x * 0.4, 0.25)).normalize_or_zero(), power: (0.35 + d.length() * 2.5).min(1.0) }),
+        ..Default::default()
     }
 }
 
 fn hud(ui: &Ui, g: &Game) {
     let (h, k) = (screen_height(), u());
-    let names = ["Você e Bia", "Léo e Nina"];
+    let names = if g.singles { ["Você", "Léo"] } else { ["Você e Bia", "Léo e Nina"] };
     ui.panel(24.0 * k, 22.0 * k, 330.0 * k, 104.0 * k);
     for t in 0..2 {
         let y = (60.0 + 44.0 * t as f32) * k;
@@ -198,14 +196,14 @@ fn hud(ui: &Ui, g: &Game) {
     }
 }
 
-fn draw_stats(ui: &Ui, v: Option<&Vision>, q: &Quality, lag: f32) {
+fn draw_stats(ui: &Ui, v: Option<&Vision>, q: &Quality, set: &Settings) {
     let k = u();
     let mut l = vec![format!("jogo {} fps · {:.1} ms · qualidade {}%", get_fps(), q.avg * 1000.0, (Quality::SCALE[q.level] * 100.0) as i32)];
     if let Some(v) = v {
         let s = v.shared.track.lock().unwrap().stats.clone();
         l.push(format!("câmera {} · {:.0} fps reais", s.cam_desc, s.cam_fps));
         l.push(format!("raquete {:.1} ms · pose {:.0} ms a {:.0} Hz", s.track_ms, s.pose_ms, s.pose_hz));
-        l.push(format!("compensação [ ]: {lag:.0} ms"));
+        l.push(format!("compensação [ ]: {:.0} ms{}", set.lag_ms, if set.auto_lag { " (automática)" } else { "" }));
     }
     let h = 26.0 * l.len() as f32 + 16.0;
     let y = screen_height() - (h + 16.0) * k;
@@ -221,18 +219,20 @@ async fn main() {
     let ui = Ui::new();
     let mut audio = Audio::new().await;
     let mut scene = Scene::new();
-    let mut set = Settings { level: Level::Easy, mode: MoveMode::Auto, games: 2, right: true, camera: a.camera, lag_ms: 70.0 };
+    let mut set = Settings { level: Level::Easy, mode: MoveMode::Auto, games: 2, right: true, camera: a.camera, lag_ms: 70.0, auto_lag: true, singles: false };
     let mut quality = Quality { level: a.quality.unwrap_or(0), avg: 0.008, timer: 0.0, target: None, fixed: a.quality.is_some() };
     let seed = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
-    let demo = |l| Game::new(l, MoveMode::Auto, 9, true, true, seed());
+    let demo = |l, one| Game::new(l, MoveMode::Auto, 9, true, true, one, seed());
 
     let mut screen = Screen::Menu;
-    let mut g = demo(Level::Normal);
+    let mut g = demo(Level::Normal, false);
     let mut vis: Option<Vision> = None;
     let mut cal = Calibration::new();
     let mut cam = Preview::default();
     let (mut sel, mut paused, mut show_cam, mut stats, mut full) = (0usize, false, true, a.stats, a.fullscreen);
     let mut mouse_prev = Vec2::ZERO;
+    let mut swing_id = 0u32;
+    let mut notice: Option<(String, f64)> = None;
     let mut raise_hold = 0.0f32;
     let mut auto = a.start.clone();
     let mut last = vision::now();
@@ -241,7 +241,9 @@ async fn main() {
 
     loop {
         // Limitador ANTES de ler a entrada: a espera não vira atraso.
-        let due = last + period;
+        // PC com folga roda a 240 fps: cada quadro sai mais fresco.
+        let fast = a.fps == 120.0 && quality.level == 0 && quality.avg < 0.0022;
+        let due = last + if fast { 1.0 / 240.0 } else { period };
         let wait = due - vision::now();
         if !a.vsync && wait > 0.0 {
             std::thread::sleep(Duration::from_secs_f64(wait));
@@ -260,6 +262,17 @@ async fn main() {
         if is_key_pressed(KeyCode::M) {
             audio.muted = !audio.muted;
         }
+        if let (true, Some(v)) = (is_key_pressed(KeyCode::F9), &vis) {
+            let msg = match vision::record::Recorder::create() {
+                Ok(r) => {
+                    let m = format!("Gravando 20 s em {}", r.path.display());
+                    *v.shared.record.lock().unwrap() = Some(r);
+                    m
+                }
+                Err(e) => format!("Não consegui gravar: {e}"),
+            };
+            notice = Some((msg, vision::now() + 5.0));
+        }
         let enter = is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::KpEnter);
         let esc = is_key_pressed(KeyCode::Escape);
         audio.set_music(screen == Screen::Menu);
@@ -272,12 +285,12 @@ async fn main() {
                 g.update(dt, &PlayerInput::default());
                 g.sfx.clear();
                 if matches!(g.phase, Phase::Finished { .. }) {
-                    g = demo(Level::Normal);
+                    g = demo(Level::Normal, set.singles);
                 }
                 let tgt = quality.target();
                 render_world(&mut scene, &g, None, dt, &quality, tgt);
 
-                const N: usize = 8;
+                const N: usize = 9;
                 let old = sel;
                 if is_key_pressed(KeyCode::Down) || is_key_pressed(KeyCode::S) {
                     sel = (sel + 1) % N;
@@ -298,6 +311,7 @@ async fn main() {
                 let items = [
                     ("Jogar com a webcam", String::new()),
                     ("Jogar com o mouse", String::new()),
+                    ("Partida", if set.singles { "1 contra 1" } else { "Duplas" }.into()),
                     ("Dificuldade", match set.level { Level::Easy => "Fácil", Level::Normal => "Normal", Level::Hard => "Difícil" }.into()),
                     ("Movimento", match set.mode { MoveMode::Auto => "Automático", MoveMode::Mixed => "Misto", MoveMode::Free => "Livre" }.into()),
                     ("Games para vencer", set.games.to_string()),
@@ -332,11 +346,15 @@ async fn main() {
                     match sel {
                         0 => go_cam = true,
                         1 => go_mouse = true,
-                        2 => set.level = match set.level { Level::Easy => Level::Normal, Level::Normal => Level::Hard, Level::Hard => Level::Easy },
-                        3 => set.mode = match set.mode { MoveMode::Auto => MoveMode::Mixed, MoveMode::Mixed => MoveMode::Free, MoveMode::Free => MoveMode::Auto },
-                        4 => set.games = match set.games { 1 => 2, 2 => 3, 3 => 6, _ => 1 },
-                        5 => set.right = !set.right,
-                        6 => set.camera = (set.camera + 1) % 4,
+                        2 => {
+                            set.singles = !set.singles;
+                            g = demo(Level::Normal, set.singles);
+                        }
+                        3 => set.level = match set.level { Level::Easy => Level::Normal, Level::Normal => Level::Hard, Level::Hard => Level::Easy },
+                        4 => set.mode = match set.mode { MoveMode::Auto => MoveMode::Mixed, MoveMode::Mixed => MoveMode::Free, MoveMode::Free => MoveMode::Auto },
+                        5 => set.games = match set.games { 1 => 2, 2 => 3, 3 => 6, _ => 1 },
+                        6 => set.right = !set.right,
+                        7 => set.camera = (set.camera + 1) % 4,
                         _ => break,
                     }
                 }
@@ -355,7 +373,7 @@ async fn main() {
                     cal = Calibration::new();
                     screen = Screen::Calib;
                 } else if go_mouse {
-                    g = Game::new(set.level, set.mode, set.games, set.right, false, seed());
+                    g = Game::new(set.level, set.mode, set.games, set.right, false, set.singles, seed());
                     paused = false;
                     screen = Screen::Play;
                 }
@@ -376,7 +394,7 @@ async fn main() {
                         let mx = q.iter().fold(0.01f32, |a, b| a.max(*b));
                         scene.racket_color = Color::new(0.88 * (q[0] / mx).max(0.15), 0.88 * (q[1] / mx).max(0.15), 0.88 * (q[2] / mx).max(0.15), 1.0);
                     }
-                    g = Game::new(set.level, set.mode, set.games, set.right, false, seed());
+                    g = Game::new(set.level, set.mode, set.games, set.right, false, set.singles, seed());
                     v.shared.track.lock().unwrap().swings.clear();
                     audio.one(&audio.ok, 0.6);
                     paused = false;
@@ -385,7 +403,7 @@ async fn main() {
                 }
                 if esc {
                     vis = None;
-                    g = demo(Level::Normal);
+                    g = demo(Level::Normal, set.singles);
                     screen = Screen::Menu;
                 }
             }
@@ -394,20 +412,26 @@ async fn main() {
                     show_cam = !show_cam;
                 }
                 if is_key_pressed(KeyCode::LeftBracket) {
+                    set.auto_lag = false;
                     set.lag_ms = (set.lag_ms - 10.0).max(0.0);
                 }
                 if is_key_pressed(KeyCode::RightBracket) {
+                    set.auto_lag = false;
                     set.lag_ms = (set.lag_ms + 10.0).min(250.0);
                 }
                 if esc {
                     paused = !paused;
                 }
                 let (input, up) = match &vis {
-                    Some(v) => camera_input(v, set.lag_ms),
+                    Some(v) => camera_input(v, set.lag_ms, &mut swing_id),
                     None => (mouse_input(&mut mouse_prev), false),
                 };
                 if !paused {
                     g.update(dt, &input);
+                }
+                // Golpes sempre atrasados = projetor ou câmera mais lentos que o previsto.
+                if let (Some(early), true, true) = (g.timing.take(), set.auto_lag, vis.is_some()) {
+                    set.lag_ms = (set.lag_ms - early.clamp(-0.15, 0.15) * 1000.0 * 0.15).clamp(20.0, 200.0);
                 }
                 for e in std::mem::take(&mut g.sfx) {
                     audio.play(e);
@@ -456,20 +480,26 @@ async fn main() {
                     if enter || raise_hold > 1.2 {
                         raise_hold = 0.0;
                         if over.is_some() {
-                            g = Game::new(set.level, set.mode, set.games, set.right, false, seed());
+                            g = Game::new(set.level, set.mode, set.games, set.right, false, set.singles, seed());
                         }
                         paused = false;
                     }
                     if is_key_pressed(KeyCode::Backspace) {
                         vis = None;
-                        g = demo(Level::Normal);
+                        g = demo(Level::Normal, set.singles);
                         screen = Screen::Menu;
                     }
                 }
             }
         }
         if stats {
-            draw_stats(&ui, vis.as_ref(), &quality, set.lag_ms);
+            draw_stats(&ui, vis.as_ref(), &quality, &set);
+        }
+        if let Some((m, _)) = notice.as_ref().filter(|n| vision::now() < n.1) {
+            ui.banner(m, 60.0 * u(), 18.0, INK);
+        }
+        if vis.as_ref().is_some_and(|v| v.shared.record.lock().unwrap().is_some()) {
+            draw_circle(screen_width() * 0.5, 22.0 * u(), 9.0 * u(), RED);
         }
         // Tempo de CPU mais o tempo que a GPU fez o próximo quadro esperar.
         quality.update(work as f32, dt);

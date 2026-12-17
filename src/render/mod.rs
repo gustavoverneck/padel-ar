@@ -26,6 +26,8 @@ pub struct Scene {
     opaque: Builder,
     clear: Builder,
     stride: [f32; 4],
+    /// Profundidade suavizada: cotovelo, punho e raquete; cotovelo e punho livres.
+    depth: [f32; 5],
     crowd: Vec<(Vec3, Color, Color, f32)>,
     pub cam: Vec3,
     pub shirt: Color,
@@ -39,6 +41,7 @@ impl Scene {
             opaque: Builder::default(),
             clear: Builder::unlit(),
             stride: [0.0; 4],
+            depth: [0.1; 5],
             crowd: vec![],
             cam: vec3(0.0, 5.6, 17.4),
             shirt: SHIRT[0],
@@ -146,7 +149,7 @@ impl Scene {
                 self.opaque.sphere(q + vec3(0.0, 0.68, 0.0), 0.2, skin, 8);
             }
         }
-        for i in 0..4 {
+        for i in (0..4).filter(|&i| g.playing(i)) {
             self.character(g, i, if i == 0 { live } else { None }, dt, detail);
         }
 
@@ -275,40 +278,62 @@ impl Scene {
         // Braços. Coordenadas locais: (direita, cima, frente), a partir do peito.
         let hand_s = if i == 0 && !g.right_handed { -1.0 } else { 1.0 };
         let world = |v: Vec3| chest + r * v.x + up * v.y + f * v.z;
-        let (grip, tip) = match live.and_then(|l| l.racket) {
-            Some(rk) => {
-                // A câmera só vê x e y; a profundidade sai do comprimento do braço:
-                // quanto menos aberto ele aparece, mais a raquete está à frente.
-                let q = (rk * 0.52).clamp_length_max(1.02);
-                let z = (1.02f32.powi(2) - q.length_squared()).max(0.0).sqrt() * 0.62;
-                let t = vec3(q.x, q.y, z);
-                let s = vec3(hand_s * 0.2, 0.0, 0.0);
-                let d = (t - s).normalize_or_zero();
-                let d = if d == Vec3::ZERO { Vec3::Z } else { d };
-                (t - d * 0.36, t)
-            }
-            None => arm_pose(&pl, g.t),
+        let smooth = (dt * 22.0).min(1.0);
+        let dz = &mut self.depth;
+        // A câmera só vê x e y. O comprimento do osso é fixo, então o quanto ele
+        // aparece encurtado diz o quanto aponta para a frente.
+        let mut bone = |from: Vec3, to: Vec2, len: f32, k: usize| {
+            let d = (to - vec2(from.x, from.y)).clamp_length_max(len);
+            let z = (len * len - d.length_squared()).max(0.0).sqrt() * 0.85;
+            dz[k] += (z - dz[k]) * smooth;
+            let v = vec3(d.x, d.y, dz[k]);
+            from + v.normalize_or(Vec3::Z) * len
         };
-        let shoulder = world(vec3(hand_s * 0.2, 0.02, 0.0));
-        let hand = shoulder + (world(grip) - shoulder).clamp_length_max(0.58);
-        arm(m, shoulder, hand, -up * 0.8 + r * hand_s * 0.5 - f * 0.3, shirt, skin, seg);
-        let tc = world(tip);
+        const ARM: f32 = 0.295;
         let col = if i == 0 { self.racket_color } else { [RED, rgb(40, 44, 60), rgb(250, 140, 40), rgb(130, 70, 200)][i] };
-        racket(m, hand, (tc - hand).normalize_or_zero(), f, col);
-
-        let free = match live.and_then(|l| l.free_hand) {
-            Some(h) => {
-                let q = (h * 0.52).clamp_length_max(0.6);
-                vec3(q.x, q.y, (0.36 - q.length_squared()).max(0.0).sqrt() * 0.5)
+        let s1 = vec3(hand_s * 0.2, 0.02, 0.0);
+        match live.map(|l| (l.racket, l.main_arm)) {
+            Some((Some(rk), Some((elbow, wrist)))) => {
+                let e = bone(s1, elbow * TORSO, ARM, 0);
+                let h = bone(e, wrist * TORSO, ARM, 1);
+                let t = bone(h, rk * TORSO, 0.35, 2);
+                arm_bones(m, world(s1), world(e), world(h), shirt, skin, seg);
+                racket(m, world(h), (world(t) - world(h)).normalize_or_zero(), f, col);
             }
-            None if pl.cheer > 0.0 => vec3(-0.4 * hand_s, 0.48, 0.1),
-            None => vec3(-0.34 * hand_s, -0.26, 0.26),
-        };
-        let s2 = world(vec3(-hand_s * 0.2, 0.02, 0.0));
-        let h2 = s2 + (world(free) - s2).clamp_length_max(0.56);
-        arm(m, s2, h2, -up * 0.8 - r * hand_s * 0.5 - f * 0.3, shirt, skin, seg);
+            other => {
+                let (grip, tip) = match other.and_then(|o| o.0) {
+                    Some(rk) => {
+                        let q = (rk * TORSO).clamp_length_max(1.02);
+                        let z = (1.02f32.powi(2) - q.length_squared()).max(0.0).sqrt() * 0.62;
+                        let t = vec3(q.x, q.y, z);
+                        let d = (t - s1).normalize_or(Vec3::Z);
+                        (t - d * 0.36, t)
+                    }
+                    None => arm_pose(&pl, g.t),
+                };
+                let shoulder = world(s1);
+                let hand = shoulder + (world(grip) - shoulder).clamp_length_max(0.58);
+                arm(m, shoulder, hand, -up * 0.8 + r * hand_s * 0.5 - f * 0.3, shirt, skin, seg);
+                racket(m, hand, (world(tip) - hand).normalize_or_zero(), f, col);
+            }
+        }
+
+        let s2 = vec3(-hand_s * 0.2, 0.02, 0.0);
+        if let Some((elbow, wrist)) = live.and_then(|l| l.free_arm) {
+            let e = bone(s2, elbow * TORSO, ARM, 3);
+            let h = bone(e, wrist * TORSO, ARM, 4);
+            arm_bones(m, world(s2), world(e), world(h), shirt, skin, seg);
+        } else {
+            let free = if pl.cheer > 0.0 { vec3(-0.4 * hand_s, 0.48, 0.1) } else { vec3(-0.34 * hand_s, -0.26, 0.26) };
+            let s2 = world(s2);
+            let h2 = s2 + (world(free) - s2).clamp_length_max(0.56);
+            arm(m, s2, h2, -up * 0.8 - r * hand_s * 0.5 - f * 0.3, shirt, skin, seg);
+        }
     }
 }
+
+/// Metros do boneco por tronco do jogador.
+const TORSO: f32 = 0.52;
 
 /// Braço com cotovelo: dois segmentos de comprimento fixo.
 fn arm(m: &mut Builder, s: Vec3, h: Vec3, bend: Vec3, shirt: Color, skin: Color, seg: usize) {
@@ -317,6 +342,10 @@ fn arm(m: &mut Builder, s: Vec3, h: Vec3, bend: Vec3, shirt: Color, skin: Color,
     let n = d.normalize_or_zero();
     let out = (bend - n * bend.dot(n)).normalize_or_zero();
     let e = (s + h) * 0.5 + out * (L * L - d.length_squared() * 0.25).max(0.0).sqrt();
+    arm_bones(m, s, e, h, shirt, skin, seg);
+}
+
+fn arm_bones(m: &mut Builder, s: Vec3, e: Vec3, h: Vec3, shirt: Color, skin: Color, seg: usize) {
     m.limb(s, s.lerp(e, 0.6), 0.078, 0.07, shirt, seg);
     m.limb(s.lerp(e, 0.5), e, 0.05, 0.048, skin, 8);
     m.limb(e, h, 0.048, 0.042, skin, 8);

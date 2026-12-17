@@ -10,12 +10,17 @@ pub mod camera;
 pub mod filter;
 pub mod pose;
 pub mod racket;
+pub mod record;
+pub mod swing;
+#[cfg(test)]
+mod sim;
 
 use macroquad::math::{vec2, Vec2};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
+pub use swing::SwingEvent;
 
 /// Relógio único do programa, em segundos.
 pub fn now() -> f64 {
@@ -47,6 +52,8 @@ pub struct Joint {
     /// Em alturas de imagem: y de 0 a 1, x de 0 a largura/altura.
     pub p: Vec2,
     pub conf: f32,
+    /// Velocidade, em alturas de imagem por segundo.
+    pub v: Vec2,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -87,16 +94,6 @@ pub struct RacketObs {
     pub by_color: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct SwingEvent {
-    /// Momento em que a câmera entregou o quadro do golpe.
-    pub t: f64,
-    /// Direção unitária, y para CIMA.
-    pub dir: Vec2,
-    /// Troncos por segundo.
-    pub speed: f32,
-}
-
 #[derive(Default, Clone, Debug)]
 pub struct Stats {
     pub cam_fps: f32,
@@ -111,6 +108,10 @@ pub struct Track {
     pub body: Option<Body>,
     pub racket: Option<RacketObs>,
     pub swings: VecDeque<SwingEvent>,
+    /// Golpe em andamento, com a força atualizada até o pico.
+    pub swing_live: Option<SwingEvent>,
+    /// Posições recentes da raquete, para casar com a pose, que é mais antiga.
+    pub trail: VecDeque<(f64, Vec2)>,
     pub frame: Option<Arc<Frame>>,
     pub stats: Stats,
     pub error: Option<String>,
@@ -137,6 +138,7 @@ pub struct Shared {
     pub pose_in: Mutex<Option<Arc<Frame>>>,
     pub pose_cv: Condvar,
     pub stop: AtomicBool,
+    pub record: Mutex<Option<record::Recorder>>,
 }
 
 pub struct Vision {
@@ -146,7 +148,7 @@ pub struct Vision {
 
 pub enum Source {
     Camera(u32),
-    /// Pasta com .jpg numerados: serve para testar sem câmera.
+    /// Pasta com .jpg numerados ou gravação feita com F9: testa sem câmera.
     Replay(std::path::PathBuf),
 }
 
@@ -158,6 +160,7 @@ impl Vision {
             pose_in: Mutex::new(None),
             pose_cv: Condvar::new(),
             stop: AtomicBool::new(false),
+            record: Mutex::new(None),
         });
         let s = shared.clone();
         let camera = std::thread::Builder::new()
@@ -193,58 +196,60 @@ impl Drop for Vision {
     }
 }
 
-/// Detecta o golpe pela velocidade da raquete. Dispara ainda na subida da
-/// velocidade (dois quadros seguidos), sem esperar o movimento terminar.
-#[derive(Default)]
-pub struct SwingDetector {
-    above: u8,
-    armed: bool,
-    last_fire: f64,
+/// Braços prontos para o boneco, em troncos a partir do meio dos ombros, y para CIMA.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Arms {
+    pub racket: Option<Vec2>,
+    /// (cotovelo, punho) do braço da raquete e do braço livre.
+    pub main: Option<(Vec2, Vec2)>,
+    pub free: Option<(Vec2, Vec2)>,
 }
 
-impl SwingDetector {
-    pub const THRESHOLD: f32 = 4.2; // troncos/s, ~2 m/s
+/// Leva tudo para o instante `now`. A cor da raquete é fresca, mas a pose tem uns
+/// 50 ms: entre uma e outra o braço girou, então giramos punho e cotovelo junto.
+pub fn arms_at(t: &Track, right_handed: bool, now: f64) -> Arms {
+    let Some(b) = t.body else { return Arms::default() };
+    let (sh, s) = (b.shoulders(), b.scale());
+    let out = |p: Vec2| vec2(p.x - sh.x, sh.y - p.y) / s;
+    let age = ((now - b.t) as f32).clamp(0.0, 0.10);
+    let ahead = |i: usize| b.j[i].p + b.j[i].v * age * 0.8;
+    let ids = |right: bool| if right { (R_SHOULDER, R_ELBOW, R_WRIST) } else { (L_SHOULDER, L_ELBOW, L_WRIST) };
 
-    pub fn update(&mut self, r: &RacketObs, scale: f32) -> Option<SwingEvent> {
-        let speed = r.v.length() / scale.max(0.03);
-        if speed < Self::THRESHOLD * 0.6 {
-            self.armed = true;
+    let (_, fe, fw) = ids(!right_handed);
+    let free = (b.ok(fe) && b.ok(fw)).then(|| (out(ahead(fe)), out(ahead(fw))));
+
+    let r = t.racket.filter(|r| now - r.t < 0.4);
+    let r_now = r.map(|r| r.p + r.v * ((now - r.t) as f32 + 0.012).min(0.07) * 0.9);
+    let (ms, me, mw) = ids(right_handed);
+    let main = (b.ok(me) && b.ok(mw)).then(|| {
+        let then = t.trail.iter().min_by(|x, y| (x.0 - b.t).abs().total_cmp(&(y.0 - b.t).abs()));
+        match (r.filter(|r| r.by_color), r_now, then) {
+            (Some(_), Some(rn), Some(&(tt, rt))) if (tt - b.t).abs() < 0.06 => {
+                let o = b.j[ms].p;
+                let turn = (rt - o).angle_between(rn - o);
+                let rot = Vec2::from_angle(if turn.is_finite() { turn.clamp(-1.4, 1.4) } else { 0.0 });
+                let w = rn + rot.rotate(b.j[mw].p - rt).clamp_length_max(s * 0.75);
+                (out(o + rot.rotate(b.j[me].p - o)), out(w))
+            }
+            _ => (out(ahead(me)), out(ahead(mw))),
         }
-        if speed < Self::THRESHOLD {
-            self.above = 0;
-            return None;
-        }
-        self.above = self.above.saturating_add(1);
-        if self.above >= 2 && self.armed && r.t - self.last_fire > 0.30 {
-            self.armed = false;
-            self.last_fire = r.t;
-            let d = r.v.normalize_or_zero();
-            return Some(SwingEvent { t: r.t, dir: vec2(d.x, -d.y), speed });
-        }
-        None
-    }
+    });
+    Arms { racket: r_now.map(out), main, free }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    fn obs(t: f64, vx: f32) -> RacketObs {
-        RacketObs { p: vec2(0.5, 0.5), v: vec2(vx, 0.0), t, by_color: true }
-    }
-    #[test]
-    fn um_golpe_gera_um_evento() {
-        let mut d = SwingDetector::default();
-        let mut n = 0;
-        for i in 0..90 {
-            let t = i as f64 / 60.0;
-            let v = if (30..45).contains(&i) { 2.5 } else { 0.1 };
-            n += d.update(&obs(t, v), 0.25).is_some() as i32;
+/// Prioridade da thread atual: +1 para a câmera, -1 para a pose, que não pode
+/// roubar tempo do jogo em PCs com poucos núcleos.
+pub fn thread_priority(level: i32) {
+    #[cfg(windows)]
+    {
+        extern "system" {
+            fn GetCurrentThread() -> *mut std::ffi::c_void;
+            fn SetThreadPriority(thread: *mut std::ffi::c_void, priority: i32) -> i32;
         }
-        assert_eq!(n, 1);
+        // SAFETY: o pseudo-identificador da thread atual é sempre válido.
+        unsafe {
+            SetThreadPriority(GetCurrentThread(), level);
+        }
     }
-    #[test]
-    fn andar_nao_e_golpe() {
-        let mut d = SwingDetector::default();
-        assert!((0..60).all(|i| d.update(&obs(i as f64 / 60.0, 0.6), 0.25).is_none()));
-    }
+    let _ = level;
 }

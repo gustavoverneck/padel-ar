@@ -78,7 +78,7 @@ impl PoseNet {
         let mut j = [Joint::default(); 17];
         for i in 0..17 {
             let o = &out[SWAP[i] * 3..];
-            j[i] = Joint { p: c.o + vec2(o[1], o[0]) * c.side, conf: o[2] };
+            j[i] = Joint { p: c.o + vec2(o[1], o[0]) * c.side, conf: o[2], v: Vec2::ZERO };
         }
         let b = Body { j, t: f.t };
         if !b.upper_visible() {
@@ -99,7 +99,12 @@ impl PoseNet {
 
 pub fn run(s: &Shared) -> TractResult<()> {
     let mut net = PoseNet::new()?;
-    let mut filt = [OneEuro::new(1.6, 6.0); 17];
+    super::thread_priority(-1);
+    // Braços quase sem filtro, porque atraso ali aparece muito; tronco mais estável.
+    let mut filt: [OneEuro; 17] = std::array::from_fn(|i| {
+        if (super::L_ELBOW..=super::R_WRIST).contains(&i) { OneEuro::new(2.6, 20.0) } else { OneEuro::new(1.6, 6.0) }
+    });
+    let mut prev: Option<Body> = None;
     let mut last_seen = 0.0;
     let mut prev_done = now();
     loop {
@@ -122,12 +127,17 @@ pub fn run(s: &Shared) -> TractResult<()> {
             for i in 0..17 {
                 if b.ok(i) {
                     b.j[i].p = filt[i].update(b.j[i].p, b.t);
+                    if let Some(o) = prev.filter(|o| o.ok(i) && b.t > o.t && b.t - o.t < 0.25) {
+                        let raw = (b.j[i].p - o.j[i].p) / (b.t - o.t) as f32;
+                        b.j[i].v = o.j[i].v.lerp(raw, 0.6);
+                    }
                 } else {
                     filt[i].reset();
                 }
             }
             b
         });
+        prev = body;
         {
             let mut t = s.track.lock().unwrap();
             if body.is_some() {
@@ -142,8 +152,8 @@ pub fn run(s: &Shared) -> TractResult<()> {
             t.stats.pose_hz += (hz - t.stats.pose_hz) * 0.1;
             prev_done = done;
         }
-        // No máximo 30 Hz, e nunca mais de ~80% de um núcleo.
-        let rest = (0.033 - dt).max(dt * 0.25);
+        // Até 60 Hz em PC rápido, e nunca mais de ~85% de um núcleo.
+        let rest = (0.0155 - dt).max(dt * 0.18);
         std::thread::sleep(Duration::from_secs_f64(rest));
     }
 }

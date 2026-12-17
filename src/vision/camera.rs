@@ -1,7 +1,8 @@
 //! Captura com o formato de menor latência e mantém só o quadro mais novo.
 
 use super::racket::RacketTracker;
-use super::{now, Frame, Shared, Source, SwingDetector};
+use super::swing::SwingDetector;
+use super::{now, record, Frame, Shared, Source};
 use nokhwa::pixel_format::RgbFormat;
 use nokhwa::utils::{CameraFormat, CameraIndex, FrameFormat, RequestedFormat, RequestedFormatType, Resolution};
 use nokhwa::Camera;
@@ -32,7 +33,7 @@ fn cost(f: &CameraFormat) -> i64 {
 }
 
 #[allow(deprecated)] // set_camera_format: o formato exato é o que queremos
-fn open(index: u32) -> Result<Camera, String> {
+fn open(index: u32) -> Result<(Camera, CameraFormat), String> {
     let idx = CameraIndex::Index(index);
     let any = RequestedFormat::new::<RgbFormat>(RequestedFormatType::None);
     let mut cam = Camera::new(idx.clone(), any)
@@ -43,20 +44,22 @@ fn open(index: u32) -> Result<Camera, String> {
     // Alguns drivers anunciam formatos que não funcionam; tenta os melhores em ordem.
     for f in fmts.iter().take(6) {
         if cam.set_camera_format(*f).is_ok() && cam.open_stream().is_ok() && cam.frame().is_ok() {
-            return Ok(cam);
+            return Ok((cam, *f));
         }
         let _ = cam.stop_stream();
     }
     cam.open_stream().map_err(|e| format!("A câmera {index} não iniciou: {e}"))?;
-    Ok(cam)
+    let f = cam.camera_format();
+    Ok((cam, f))
 }
 
 pub fn run(s: &Shared, src: Source) -> Result<(), String> {
+    super::thread_priority(1);
     let mut p = Pipeline::default();
     match src {
         Source::Camera(i) => {
-            let mut cam = open(i)?;
-            let f = cam.camera_format();
+            let (mut cam, f) = open(i)?;
+            let mut clock = Clock::default();
             s.track.lock().unwrap().stats.cam_desc = format!(
                 "{}x{} {} {} fps",
                 f.resolution().width(), f.resolution().height(), f.format(), f.frame_rate()
@@ -65,7 +68,7 @@ pub fn run(s: &Shared, src: Source) -> Result<(), String> {
             while !s.stop.load(Ordering::Relaxed) {
                 match cam.frame() {
                     Ok(b) => {
-                        let t = now();
+                        let t = clock.captured(now(), b.capture_timestamp().map(|d| d.as_secs_f64()));
                         fails = 0;
                         let r: Resolution = b.resolution();
                         if let Some(f) = shrink(b.source_frame_format(), b.buffer(), r.width() as usize, r.height() as usize, t) {
@@ -83,32 +86,52 @@ pub fn run(s: &Shared, src: Source) -> Result<(), String> {
             }
             let _ = cam.stop_stream();
         }
-        Source::Replay(dir) => {
-            let mut files: Vec<_> = std::fs::read_dir(&dir)
-                .map_err(|e| format!("{}: {e}", dir.display()))?
-                .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| p.extension().is_some_and(|x| x == "jpg"))
-                .collect();
-            files.sort();
-            if files.is_empty() {
-                return Err("Nenhum .jpg na pasta de replay".into());
-            }
-            s.track.lock().unwrap().stats.cam_desc = "replay 30 fps".into();
-            let mut next = now();
-            for f in files.iter().cycle() {
-                if s.stop.load(Ordering::Relaxed) {
-                    break;
+        Source::Replay(path) => {
+            let frames = record::load(&path)?;
+            s.track.lock().unwrap().stats.cam_desc = "gravação".into();
+            loop {
+                let t0 = now();
+                for (t, jpg) in &frames {
+                    std::thread::sleep(Duration::from_secs_f64((t0 + t - now()).max(0.0)));
+                    if s.stop.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
+                    if let Some(f) = shrink(FrameFormat::MJPEG, jpg, 0, 0, now()) {
+                        p.feed(s, f);
+                    }
                 }
-                let b = std::fs::read(f).map_err(|e| e.to_string())?;
-                if let Some(f) = shrink(FrameFormat::MJPEG, &b, 0, 0, now()) {
-                    p.feed(s, f);
-                }
-                next += 1.0 / 30.0;
-                std::thread::sleep(Duration::from_secs_f64((next - now()).max(0.0)));
+                std::thread::sleep(Duration::from_millis(33));
             }
         }
     }
     Ok(())
+}
+
+/// Instante real de captura. O quadro às vezes espera no driver ou no sistema; essa
+/// espera varia e estragaria a velocidade medida. O relógio da câmera não é o nosso,
+/// então usa a MENOR diferença recente entre os dois como referência.
+#[derive(Default)]
+struct Clock {
+    base: Option<f64>,
+    last: f64,
+}
+
+impl Clock {
+    fn captured(&mut self, arrival: f64, stamp: Option<f64>) -> f64 {
+        let mut t = arrival;
+        if let Some(ts) = stamp {
+            let off = arrival - ts;
+            let base = match self.base {
+                // Sobe devagar para acompanhar a deriva entre os relógios.
+                Some(b) if (off - b).abs() < 0.5 => (b + 0.00005).min(off),
+                _ => off,
+            };
+            self.base = Some(base);
+            t = (ts + base).clamp(arrival - 0.12, arrival);
+        }
+        self.last = t.max(self.last + 0.001);
+        self.last
+    }
 }
 
 #[derive(Default)]
@@ -129,14 +152,25 @@ impl Pipeline {
         let body = s.track.lock().unwrap().body;
         let r = self.tracker.update(&f, body.as_ref(), &cal);
         let fresh = r.filter(|r| r.t == f.t);
-        let sw = fresh.and_then(|r| self.swing.update(&r, body.map_or(cal.scale, |b| b.scale())));
+        let scale = body.map_or(cal.scale, |b| b.scale());
+        let sh = body.map(|b| b.shoulders());
+        let sw = fresh.and_then(|r| self.swing.update(&r, sh, scale, cal.right_handed));
 
         let fps = 1.0 / (f.t - self.prev_t).max(1e-3) as f32;
         self.prev_t = f.t;
         let mut t = s.track.lock().unwrap();
         t.racket = r;
+        if let Some(r) = fresh {
+            t.trail.push_back((r.t, r.p));
+            while t.trail.front().is_some_and(|x| r.t - x.0 > 0.35) {
+                t.trail.pop_front();
+            }
+        }
         if let Some(sw) = sw {
-            t.swings.push_back(sw);
+            if t.swing_live.is_none_or(|l| l.id != sw.id) {
+                t.swings.push_back(sw);
+            }
+            t.swing_live = Some(sw);
             while t.swings.len() > 4 {
                 t.swings.pop_front();
             }
@@ -144,7 +178,14 @@ impl Pipeline {
         t.stats.cam_fps += (fps - t.stats.cam_fps) * 0.08;
         let ms = (now() - f.t) as f32 * 1000.0;
         t.stats.track_ms += (ms - t.stats.track_ms) * 0.1;
-        t.frame = Some(f);
+        t.frame = Some(f.clone());
+        drop(t);
+        let mut rec = s.record.lock().unwrap();
+        if let Some(r) = rec.as_mut() {
+            if !matches!(r.push(&f), Ok(true)) {
+                *rec = None;
+            }
+        }
     }
 }
 
@@ -230,6 +271,19 @@ mod tests {
         assert_eq!((f.w, f.h), (320, 240));
         assert!(f.rgb[300 * 3] > 240 && f.rgb[300 * 3 + 1] < 15);
         assert!(f.rgb[10 * 3].abs_diff(f.rgb[10 * 3 + 2]) < 3);
+    }
+    #[test]
+    fn relogio_remove_a_espera_do_driver() {
+        let mut c = Clock::default();
+        // Quadros a cada 33 ms que chegam com espera variável, em outro relógio.
+        let wait = [0.0, 0.0, 0.018, 0.004, 0.030, 0.0, 0.011, 0.025, 0.0, 0.007];
+        let t: Vec<f64> = (0..100).map(|i| {
+            let shot = i as f64 / 30.0;
+            c.captured(5.0 + shot + 0.02 + wait[i % 10], Some(900.0 + shot))
+        }).collect();
+        assert!(t.windows(2).all(|w| (w[1] - w[0] - 1.0 / 30.0).abs() < 0.002), "{t:?}");
+        // Sem horário da câmera, vale a chegada.
+        assert_eq!(Clock::default().captured(3.0, None), 3.0);
     }
     #[test]
     fn quadro_truncado_nao_quebra() {

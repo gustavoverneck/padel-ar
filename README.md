@@ -1,8 +1,8 @@
 # Padel AR
 
-Jogo de padel em duplas controlado pelo corpo. A webcam vê você e sua raquete de
+Jogo de padel controlado pelo corpo, em duplas ou 1 contra 1. A webcam vê você e sua raquete de
 pingue-pongue, e o jogo vai para o projetor ou a TV. Tudo em Rust, rodando só no
-seu PC: nenhuma imagem é gravada nem enviada.
+seu PC: nenhuma imagem é enviada, e só há gravação se você apertar `F9`.
 
 ## Montagem
 
@@ -27,7 +27,14 @@ seu PC: nenhuma imagem é gravada nem enviada.
 | Braço para cima | Lob |
 | Braço para baixo com a bola alta | Smash |
 
-O anel no chão fecha no instante ideal do golpe. Adiantar cruza a bola, atrasar abre.
+O anel no chão fecha no instante ideal do golpe. A bola vai para o lado do movimento;
+adiantar abre mais o ângulo e atrasar segura no meio.
+
+**Para o golpe ser bem reconhecido**, arme antes: abra o braço (ou cruze, no revés) e
+então bata. Levar o braço para trás não conta como golpe. Para o lob, comece embaixo;
+para o smash, comece no alto.
+
+**Partida:** *Duplas* (com parceiro da máquina) ou *1 contra 1*.
 
 **Movimento:** no *Automático* o boneco corre sozinho; no *Misto* seu deslocamento
 ajuda; no *Livre* só o seu corpo o move para os lados.
@@ -38,14 +45,17 @@ ajuda; no *Livre* só o seu corpo o move para os lados.
 |---|---|
 | `F11` ou `F` | Tela cheia |
 | `F3` | Medidas de latência e fps |
-| `[` e `]` | Compensação de atraso (padrão 70 ms) |
+| `[` e `]` | Compensação de atraso manual (desliga o ajuste automático) |
+| `F9` | Grava 20 s da câmera em um arquivo `.prec`, ao lado do jogo |
 | `C` | Mostra ou esconde a câmera |
 | `M` | Som |
 | `Esc` | Pausa |
 
-**Ajuste da compensação:** se bate na hora certa e aparece "Fora do tempo", aumente
-com `]` até os golpes saírem "Perfeito!". Ligue o *modo jogo* do projetor: é onde
-costuma estar a maior parte do atraso.
+**Compensação:** o jogo se ajusta sozinho pelos seus primeiros golpes. Ligue o *modo
+jogo* do projetor: é onde costuma estar a maior parte do atraso.
+
+**Golpe não reconhecido?** Aperte `F9` e jogue 20 s. O arquivo `.prec` contém as imagens
+da câmera e permite repetir exatamente os mesmos golpes com `--replay ARQUIVO`.
 
 ## Opções de linha de comando
 
@@ -57,14 +67,17 @@ costuma estar a maior parte do atraso.
 | `--vsync` | Sem cortes na imagem, com um pouco mais de atraso |
 | `--qualidade 0..3` | Fixa a resolução interna (0 = 100%, 3 = 45%) |
 | `--stats` | Abre com as medidas na tela |
-| `--replay PASTA` | Usa imagens .jpg no lugar da webcam (testes) |
+| `--replay ARQUIVO` | Repete uma gravação `.prec` (ou pasta de .jpg) no lugar da webcam |
 
 ## Como a latência é mantida baixa
 
 - Sem filas: câmera, pose e jogo rodam em threads separadas e sempre usam o dado mais novo.
 - A raquete é seguida pela cor em todos os quadros da câmera (2 a 4 ms). A IA de pose
   (MoveNet, 192x192, só CPU) roda em paralelo e não segura a raquete.
-- O golpe é reconhecido no começo do movimento, sem esperar o fim.
+- O golpe é reconhecido no começo do movimento; a força é atualizada até o pico.
+- Golpe rápido borra a raquete: o jogo procura a cor diluída que acabou de aparecer.
+- Punho e cotovelo, que vêm da pose mais lenta, são girados junto com a raquete atual.
+- O instante de cada quadro vem da câmera, não da chegada ao programa.
 - O golpe vale pelo momento em que o braço se moveu, não por quando o jogo soube dele.
 - A espera do limitador de fps vem antes da leitura da câmera.
 - A resolução 3D diminui sozinha se o PC não acompanhar.
@@ -78,7 +91,8 @@ cargo run --release
 Precisa do Rust e, no Windows, do Visual Studio Build Tools (C++). No Linux:
 `libasound2-dev libx11-dev libxi-dev libgl1-mesa-dev libclang-dev`.
 
-`cargo test --release` joga partidas inteiras sem tela e simula jogadores com atraso.
+`cargo test --release` joga partidas inteiras sem tela e simula jogadores com atraso,
+borrão e pouca luz (`cargo test --release reconhecimento -- --nocapture` mostra os números).
 
 ## Código
 
@@ -86,7 +100,10 @@ Precisa do Rust e, no Windows, do Visual Studio Build Tools (C++). No Linux:
 |---|---|
 | `src/vision/camera.rs` | Captura e escolha do formato |
 | `src/vision/racket.rs` | Rastreamento da raquete por cor |
+| `src/vision/swing.rs` | Reconhecimento do golpe |
 | `src/vision/pose.rs` | Pose do corpo |
+| `src/vision/record.rs` | Gravação para diagnóstico |
+| `src/vision/sim.rs` | Jogador simulado que mede o reconhecimento |
 | `src/game/` | Física, regras, placar, adversários |
 | `src/render/` | Cena 3D e interface |
 | `src/audio.rs` | Sons sintetizados |

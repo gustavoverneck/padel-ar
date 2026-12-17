@@ -10,6 +10,7 @@ pub struct Score {
     pub target: u8,
     /// Ordem de saque: jogador, adversário, parceiro, adversário.
     turn: usize,
+    singles: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -20,11 +21,11 @@ pub enum Won {
 }
 
 impl Score {
-    pub fn new(target: u8) -> Self {
-        Score { points: [0; 2], games: [0; 2], target, turn: 0 }
+    pub fn new(target: u8, singles: bool) -> Self {
+        Score { points: [0; 2], games: [0; 2], target, turn: 0, singles }
     }
     pub fn server(&self) -> usize {
-        [0, 2, 1, 3][self.turn % 4]
+        if self.singles { [0, 2][self.turn % 2] } else { [0, 2, 1, 3][self.turn % 4] }
     }
     pub fn award(&mut self, t: Team) -> Won {
         self.points[t] += 1;
@@ -53,7 +54,7 @@ mod tests {
     use super::*;
     #[test]
     fn game_e_partida() {
-        let mut s = Score::new(2);
+        let mut s = Score::new(2, false);
         for _ in 0..3 {
             assert_eq!(s.award(0), Won::Point);
             s.award(1);
