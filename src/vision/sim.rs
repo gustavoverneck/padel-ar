@@ -181,7 +181,7 @@ pub fn run(sc: &Scenario, n: usize) -> Report {
             pose = Some(b);
         }
         let f = render(t, sc);
-        let r = tracker.update(&f, pose.as_ref(), &cal);
+        let r = tracker.update(&f, pose.as_ref(), &cal, None);
         let Some(ev) = r.filter(|r| r.t == f.t).and_then(|r| det.update(&r, pose.map(|b| b.shoulders()), S, true)) else { continue };
         if last_id == ev.id {
             continue; // só atualização da força
@@ -244,7 +244,7 @@ fn mao_acompanha_sem_atraso() {
             }
         }
         t.body = Some(b);
-        t.racket = tracker.update(&render(now, &sc), t.body.as_ref(), &cal);
+        t.racket = tracker.update(&render(now, &sc), t.body.as_ref(), &cal, None);
         if let Some(r) = t.racket {
             t.trail.push_back((r.t, r.p));
             if t.trail.len() > 10 {
@@ -277,7 +277,7 @@ fn movimento_lateral_nao_vira_avanco() {
         for i in 0..(CYCLE * 6.0 * fps) as usize {
             let t = i as f64 / fps;
             let pose = body(t - 0.045, 0.3);
-            let Some(r) = tracker.update(&render(t, &sc), Some(&pose), &cal) else { continue };
+            let Some(r) = tracker.update(&render(t, &sc), Some(&pose), &cal, None) else { continue };
             if !r.by_color {
                 continue;
             }

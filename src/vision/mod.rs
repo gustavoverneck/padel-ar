@@ -16,6 +16,8 @@ pub mod record;
 pub mod swing;
 #[cfg(test)]
 mod sim;
+#[cfg(test)]
+mod replay_check;
 
 use macroquad::math::{vec2, Vec2};
 use std::collections::VecDeque;
@@ -134,11 +136,13 @@ pub struct Calib {
     pub center_x: f32,
     pub scale: f32,
     pub shirt: [u8; 3],
+    /// Jogando com a mão (sem raquete).
+    pub hand: bool,
 }
 
 impl Default for Calib {
     fn default() -> Self {
-        Calib { color: None, right_handed: true, center_x: 0.66, scale: 0.25, shirt: [235, 80, 60] }
+        Calib { color: None, right_handed: true, center_x: 0.66, scale: 0.25, shirt: [235, 80, 60], hand: false }
     }
 }
 
@@ -276,4 +280,39 @@ pub fn thread_priority(level: i32) {
         }
     }
     let _ = level;
+}
+
+/// Filtro One Euro: segura a tremedeira parada e quase não atrasa em movimento rápido.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OneEuro {
+    x: Option<Vec2>,
+    dx: Vec2,
+    t: f64,
+}
+
+impl OneEuro {
+    /// Corte mínimo (Hz) e quanto a velocidade abre o corte; ajustados na gravação de teste.
+    const MIN_CUT: f32 = 2.0;
+    const BETA: f32 = 2.0;
+    pub fn reset(&mut self) {
+        self.x = None;
+    }
+    pub fn update(&mut self, t: f64, p: Vec2) -> Vec2 {
+        let a = |c: f32, dt: f32| {
+            let r = std::f32::consts::TAU * c * dt;
+            r / (r + 1.0)
+        };
+        let Some(x) = self.x.filter(|_| t - self.t < 0.3) else {
+            self.x = Some(p);
+            self.dx = Vec2::ZERO;
+            self.t = t;
+            return p;
+        };
+        let dt = ((t - self.t) as f32).max(1e-3);
+        self.t = t;
+        self.dx += ((p - x) / dt - self.dx) * a(1.0, dt);
+        let y = x + (p - x) * a(Self::MIN_CUT + Self::BETA * self.dx.length(), dt);
+        self.x = Some(y);
+        y
+    }
 }

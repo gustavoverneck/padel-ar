@@ -40,7 +40,7 @@ fn args() -> Args {
             "--tela-cheia" => a.fullscreen = true,
             "--stats" => a.stats = true,
             "--qualidade" => a.quality = it.next().and_then(|v| v.parse().ok()).map(|q: usize| q.min(3)),
-            "--iniciar" => a.start = it.next(), // demo | mouse | camera
+            "--iniciar" => a.start = it.next(), // demo | mouse | camera | mao
             _ => eprintln!("opção desconhecida: {k}"),
         }
     }
@@ -199,6 +199,25 @@ struct TableInput {
     last_hand: f64,
     est: vision::paddle::PaddleEstimator,
     hand_depth: vision::paddle::DepthFilter,
+    /// Normal da palma suavizada (modo mão).
+    hand_n: Option<Vec3>,
+}
+
+/// Jogando com a mão, a mão é a raquete: face do tamanho da raquete do nível fácil
+/// ou maior, e o ângulo da palma vale só em parte (o pulso não gira como um cabo).
+const HAND_RADIUS: f32 = 1.3;
+fn hand_face(n: Vec3) -> (f32, Vec2) {
+    let (tilt, axis) = face_from(n);
+    ((tilt * 0.6).min(0.6), axis)
+}
+
+fn new_table(set: &Settings, cam: bool) -> TableGame {
+    let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
+    let mut g = TableGame::new(set.level, set.games, false, seed);
+    if set.hand && cam {
+        g.radius *= HAND_RADIUS;
+    }
+    g
 }
 
 /// Ângulo da face a partir da normal da palma (câmera: x direita, y cima, z para ela).
@@ -226,22 +245,24 @@ fn table_input(v: &Vision, st: &mut TableInput) -> (Vec<Sample>, Option<Shown>, 
     // Mão 3D: ângulo de verdade (aberta ou fechada) e distância pelo tamanho.
     let fresh_hand = t.hand.filter(|h| now - h.t < 0.2 && h.score > 0.6);
     for h in t.hands.iter().filter(|h| h.t > st.last_hand && h.score > 0.6) {
-        let fwd = st.hand_depth.update(h.t, vision::paddle::distance(vision::hand::HAND_SIZE, h.size()));
-        if hand_mode {
-            let (tilt, axis) = face_from(h.normal());
-            samples.push(Sample { t: h.t, p: map(h.palm()), tilt, axis, forward: fwd, signed: true });
-        }
+        st.hand_depth.update(h.t, vision::paddle::distance(vision::hand::HAND_SIZE, h.size()));
+        let n = h.normal();
+        st.hand_n = Some(st.hand_n.filter(|_| hand_mode).map_or(n, |m| m.lerp(n, 0.5).normalize_or(n)));
     }
     if let Some(l) = t.hands.back() {
         st.last_hand = st.last_hand.max(l.t);
     }
     st.est.arm(&b, cal.right_handed);
-    let use_paddle = !hand_mode || fresh_hand.is_none();
+    // Modo mão: a marca já é a palma filtrada, a cada quadro da câmera.
+    let palm_face = st.hand_n.filter(|_| hand_mode && fresh_hand.is_some()).map(hand_face);
     for o in t.paddle.iter().filter(|o| o.t > st.last) {
-        let pose = st.est.update(o, s);
-        if !use_paddle {
+        if hand_mode {
+            if let Some((tilt, axis)) = palm_face {
+                samples.push(Sample { t: o.t, p: map(o.p), tilt, axis, forward: st.hand_depth.forward, signed: true });
+            }
             continue;
         }
+        let pose = st.est.update(o, s);
         let mut smp = Sample { t: o.t, p: map(o.p), tilt: pose.tilt, axis: pose.axis, forward: pose.forward, signed: false };
         if let Some(h) = fresh_hand {
             // Com a raquete na mão, a face fica paralela à palma.
@@ -257,8 +278,9 @@ fn table_input(v: &Vision, st: &mut TableInput) -> (Vec<Sample>, Option<Shown>, 
     let vel = t.racket.map_or(Vec2::ZERO, |r| vec2(r.v.x, -r.v.y) / s * 0.42);
     let shown = match (fresh_hand, hand_mode) {
         (Some(h), true) => {
-            let (tilt, axis) = face_from(h.normal());
-            Some((map(h.palm()), tilt, axis, vel, true, st.hand_depth.forward))
+            let (tilt, axis) = palm_face.unwrap_or_else(|| hand_face(h.normal()));
+            let p = t.racket.filter(|r| now - r.t < 0.2).map_or(h.palm(), |r| r.p);
+            Some((map(p), tilt, axis, vel, true, st.hand_depth.forward))
         }
         (Some(h), false) => {
             let (tilt, axis) = face_from(h.normal());
@@ -553,6 +575,10 @@ async fn main() {
                 }
                 match auto.take().as_deref() {
                     Some("camera") => go_cam = true,
+                    Some("mao") => {
+                        set.hand = true;
+                        go_cam = true;
+                    }
                     Some("mouse") => go_mouse = true,
                     _ => {}
                 }
@@ -560,14 +586,18 @@ async fn main() {
                     drop(vis.take()); // solta a câmera antes de reabrir
                     let src = match &a.replay { Some(p) => Source::Replay(p.into()), None => Source::Camera(set.camera) };
                     let v = Vision::start(src);
-                    v.shared.calib.lock().unwrap().right_handed = set.right;
+                    {
+                        let mut c = v.shared.calib.lock().unwrap();
+                        c.right_handed = set.right;
+                        c.hand = set.hand;
+                    }
                     vis = Some(v);
                     cam = Preview::default();
                     cal = Calibration::new(set.hand);
                     screen = Screen::Calib;
                 } else if go_mouse {
                     g = Game::new(set.level, set.mode, set.games, set.right, false, set.singles, seed());
-                    tg = TableGame::new(set.level, set.games, false, seed());
+                    tg = new_table(&set, vis.is_some());
                     mouse_paddle = None;
                     paused = false;
                     screen = Screen::Play;
@@ -590,7 +620,7 @@ async fn main() {
                         scene.racket_color = Color::new(0.88 * (q[0] / mx).max(0.15), 0.88 * (q[1] / mx).max(0.15), 0.88 * (q[2] / mx).max(0.15), 1.0);
                     }
                     g = Game::new(set.level, set.mode, set.games, set.right, false, set.singles, seed());
-                    tg = TableGame::new(set.level, set.games, false, seed());
+                    tg = new_table(&set, vis.is_some());
                     tg.lag = set.lag_ms as f64 / 1000.0;
                     tin = TableInput { last: vision::now(), last_hand: vision::now(), ..Default::default() };
                     tin.est.hand = set.hand;
@@ -730,7 +760,7 @@ async fn main() {
                         raise_hold = 0.0;
                         if over.is_some() {
                             g = Game::new(set.level, set.mode, set.games, set.right, false, set.singles, seed());
-                            tg = TableGame::new(set.level, set.games, false, seed());
+                            tg = new_table(&set, vis.is_some());
                         }
                         paused = false;
                     }

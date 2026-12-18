@@ -258,6 +258,13 @@ pub fn run(s: &Shared) -> TractResult<()> {
                 }
             }
         }
+        // A mão tem de estar no braço que joga: a outra (no teclado, no rosto) não serve.
+        if let (Some(o), Some(b)) = (found, body) {
+            let w = if right { R_WRIST } else { L_WRIST };
+            if b.ok(w) && o.pts[0].truncate().distance(b.j[w].p) > b.scale() * 0.7 {
+                found = None;
+            }
+        }
         if found.is_some() {
             misses = 0;
         }

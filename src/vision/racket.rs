@@ -136,6 +136,13 @@ impl Shape {
     }
 }
 
+/// Palma vista pela IA da mão, para guiar a marca no modo mão.
+#[derive(Clone, Copy, Debug)]
+pub struct HandHint {
+    pub palm: Vec2,
+    pub t: f64,
+}
+
 const CELL: usize = 8;
 /// Nenhum braço passa disto, em troncos por segundo (~20 m/s).
 pub const MAX_SPEED: f32 = 40.0;
@@ -148,10 +155,32 @@ pub struct RacketTracker {
     prev: Vec<u8>,
     shape: Option<Shape>,
     avoid: Vec<(Vec2, f32)>,
+    /// Modo mão: última palma usada, velocidade dela e o filtro da marca.
+    palm: Option<(f64, Vec2)>,
+    palm_v: Vec2,
+    euro: super::OneEuro,
 }
 
 impl RacketTracker {
-    pub fn update(&mut self, f: &Frame, body: Option<&Body>, cal: &Calib) -> Option<RacketObs> {
+    pub fn update(&mut self, f: &Frame, body: Option<&Body>, cal: &Calib, hint: Option<HandHint>) -> Option<RacketObs> {
+        // Modo mão: a IA da mão manda. A palma, levada para este quadro pela velocidade,
+        // é a marca; a cor da pele só entra quando a mão some, e só perto dela.
+        if cal.hand {
+            if let Some(h) = hint.filter(|h| f.t >= h.t && f.t - h.t < 0.15) {
+                if self.palm.is_none_or(|q| q.0 != h.t) {
+                    let v = self.palm.filter(|q| h.t - q.0 > 0.001 && h.t - q.0 < 0.2).map(|q| (h.palm - q.1) / (h.t - q.0) as f32);
+                    self.palm_v = v.map_or(Vec2::ZERO, |v| (self.palm_v + v) * 0.5).clamp_length_max(8.0);
+                    self.palm = Some((h.t, h.palm));
+                }
+                // A IA da mão roda a ~20 Hz; entre uma e outra, a palma anda pela velocidade.
+                let p = self.euro.update(f.t, h.palm + self.palm_v * (f.t - h.t).min(0.1) as f32);
+                self.last = Some(RacketObs { p, v: self.palm_v, t: f.t, by_color: true, shape: None });
+                self.prev.clone_from(&f.rgb);
+                return self.last;
+            }
+        }
+        self.euro.reset();
+        let hint_palm = hint.filter(|h| cal.hand && f.t - h.t < 0.5).map(|h| h.palm);
         let hand = cal.color.is_some_and(|m| m.skin);
         let wrist = body.and_then(|b| {
             let w = if cal.right_handed { R_WRIST } else { L_WRIST };
@@ -159,6 +188,10 @@ impl RacketTracker {
             let tip = if hand { palm(b, cal.right_handed)? } else { forearm_tip(b, cal.right_handed)? };
             Some(tip + b.j[w].v * age * 0.8)
         });
+        let wrist = hint_palm.or(wrist);
+        if hand && wrist.is_none() {
+            return None; // sem pista de onde está a mão, não procura a pele na imagem toda
+        }
         let scale = body.map_or(cal.scale, |b| b.scale());
         // Com a mão, o rosto e a outra mão têm a mesma cor: ficam de fora da busca.
         self.avoid.clear();
@@ -279,7 +312,8 @@ impl RacketTracker {
                     s *= 0.15 + near(q, scale * wide);
                 }
                 if let Some(q) = wrist {
-                    if c.distance(q) > scale * 2.6 {
+                    // Com a pele, só perto da mão: porta de madeira e rosto têm a mesma cor.
+                    if c.distance(q) > scale * if m.skin { 0.9 } else { 2.6 } {
                         continue; // ninguém tem braço desse tamanho
                     }
                     s *= 0.02 + near(q, scale * 1.6 * wide);
@@ -441,7 +475,7 @@ pub mod tests {
         for i in 0..60 {
             let t = i as f64 / 60.0;
             let p = vec2(0.3 + 0.7 * t as f32, 0.5 + 0.2 * (t as f32 * 5.0).sin());
-            let o = tr.update(&scene(p, t), None, &cal).unwrap();
+            let o = tr.update(&scene(p, t), None, &cal, None).unwrap();
             assert!(o.p.distance(p) < 0.01, "quadro {i}: {:?} x {p:?}", o.p);
             if i > 5 {
                 assert!((o.v.x - 0.7).abs() < 0.25, "vel {:?}", o.v);
@@ -498,7 +532,7 @@ pub mod tests {
         for i in 0..40 {
             let t = i as f64 / 30.0;
             let hand = vec2(0.80 + 0.2 * (t as f32 * 3.0).sin().abs(), 0.35 + 0.25 * (t as f32 * 2.0).cos().abs());
-            let o = tr.update(&frame(hand, t), Some(&body(hand, t)), &cal).unwrap();
+            let o = tr.update(&frame(hand, t), Some(&body(hand, t)), &cal, None).unwrap();
             assert!(o.by_color && o.p.distance(hand) < 0.02, "quadro {i}: {:?} x {hand:?}", o.p);
         }
     }
@@ -537,7 +571,7 @@ pub mod tests {
             let mut tr = RacketTracker::default();
             let mut f = disc(c, rad);
             f.t = i as f64;
-            let o = tr.update(&f, None, &cal).unwrap();
+            let o = tr.update(&f, None, &cal, None).unwrap();
             let d = o.shape.unwrap().axes().0 * 240.0;
             worst = worst.max((d / (2.0 * rad) - 1.0).abs());
         }

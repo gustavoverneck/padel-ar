@@ -136,6 +136,12 @@ impl Clock {
     }
 }
 
+/// Palma mais recente da IA da mão e sua velocidade.
+fn hand_hint(t: &super::Track) -> Option<super::racket::HandHint> {
+    let a = t.hands.back().filter(|h| h.score > 0.6)?;
+    Some(super::racket::HandHint { palm: a.palm(), t: a.t })
+}
+
 #[derive(Default)]
 struct Pipeline {
     tracker: RacketTracker,
@@ -146,15 +152,19 @@ struct Pipeline {
 impl Pipeline {
     fn feed(&mut self, s: &Shared, f: Frame, hi: Option<Frame>) {
         let f = Arc::new(f);
+        let hi = hi.map(Arc::new).unwrap_or_else(|| f.clone());
         // Entrega à pose e à mão sem esperar; se estiverem ocupadas, o quadro velho é trocado.
         *s.pose_in.lock().unwrap() = Some(f.clone());
         s.pose_cv.notify_one();
-        *s.hand_in.lock().unwrap() = Some(hi.map(Arc::new).unwrap_or_else(|| f.clone()));
+        *s.hand_in.lock().unwrap() = Some(hi.clone());
         s.hand_cv.notify_one();
 
         let cal = *s.calib.lock().unwrap();
-        let body = s.track.lock().unwrap().body;
-        let r = self.tracker.update(&f, body.as_ref(), &cal);
+        let (body, hint) = {
+            let t = s.track.lock().unwrap();
+            (t.body, hand_hint(&t))
+        };
+        let r = self.tracker.update(&f, body.as_ref(), &cal, hint);
         let fresh = r.filter(|r| r.t == f.t);
         let scale = body.map_or(cal.scale, |b| b.scale());
         let sh = body.map(|b| b.shoulders());
@@ -190,7 +200,7 @@ impl Pipeline {
         drop(t);
         let mut rec = s.record.lock().unwrap();
         if let Some(r) = rec.as_mut() {
-            if !matches!(r.push(&f), Ok(true)) {
+            if !matches!(r.push(&hi), Ok(true)) {
                 *rec = None;
             }
         }

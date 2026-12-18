@@ -2,8 +2,8 @@
 1 ICON "padel-ar.ico"
 1 24 "padel-ar.manifest"
 1 VERSIONINFO
-FILEVERSION     0,5,0,0
-PRODUCTVERSION  0,5,0,0
+FILEVERSION     0,5,1,0
+PRODUCTVERSION  0,5,1,0
 FILEOS          VOS_NT_WINDOWS32
 FILETYPE        VFT_APP
 BEGIN
@@ -13,12 +13,12 @@ BEGIN
     BEGIN
       VALUE "CompanyName",      "Gustavo Verneck"
       VALUE "FileDescription",  "Padel AR - pingue-pongue e padel com a webcam"
-      VALUE "FileVersion",      "0.5.0"
+      VALUE "FileVersion",      "0.5.1"
       VALUE "InternalName",     "padel-ar"
       VALUE "LegalCopyright",   "Gustavo Verneck"
       VALUE "OriginalFilename", "padel-ar.exe"
       VALUE "ProductName",      "Padel AR"
-      VALUE "ProductVersion",   "0.5.0"
+      VALUE "ProductVersion",   "0.5.1"
     END
   END
   BLOCK "VarFileInfo"
