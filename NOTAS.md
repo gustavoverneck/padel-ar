@@ -1,11 +1,10 @@
 Baixe `padel-ar.exe` e abra. Não precisa instalar nada.
 
-- O .exe agora é compilado num Windows, com o compilador da Microsoft, sem depender de
-  componentes extras, e traz nome,
-  versão, ícone e manifesto: o antivírus tende a desconfiar menos.
-- Câmera do pingue-pongue mais alta
-- Avanço da raquete medido com mais precisão e sem leituras falsas por borrão
-- Jogar com a raquete ou só com a mão
-- Raquete realista: ângulo, avanço e efeito
+- Reconhecimento da mão em 3D com o MediaPipe (Google): 21 pontos da mão
+- Ângulo da raquete agora com sentido (face aberta ou fechada), pela palma
+- Avanço para a mesa pelo tamanho 3D da mão, que não muda quando ela gira
+- Jogando só com a mão: posição, ângulo e avanço vêm da mão 3D
+- Se a mão se perder, o detector de palma a reencontra sozinho
+- O esqueleto da mão aparece na imagem da câmera
 
 Guia completo em `LEIA-ME.md`, no branch `windows`.

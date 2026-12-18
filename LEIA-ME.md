@@ -15,16 +15,29 @@ seu PC: nenhuma imagem é enviada, e só há gravação se você apertar `F9`.
   camisa ou parede da mesma cor. Se os dois lados forem pretos, cole um papel colorido.
 - Espaço livre em volta, e raquete bem firme na mão.
 
+## Reconhecimento
+
+| Parte | Modelo | O que dá |
+|---|---|---|
+| Mão | MediaPipe Hand Landmarker (Google), 21 pontos 3D | ângulo da palma com sentido, distância pelo tamanho 3D, posição |
+| Achar a mão perdida | MediaPipe Palm Detection | recomeça o acompanhamento sem depender do corpo |
+| Corpo | MoveNet Lightning (Google), 17 pontos | ombros, braços e onde procurar a mão |
+| Raquete | cor da borracha, em todos os quadros | posição rápida e precisa, avanço pelo tamanho |
+
+Tudo roda no seu PC, só na CPU, em Rust puro (`tract`). A mão usa uma imagem de 480
+linhas, recortada e girada em volta dela, como no MediaPipe original. Nos testes, os 21
+pontos batem com o MediaPipe do Google com diferença de até 2 px.
+
+**Com a raquete:** a cor dá a posição; a mão dá o ângulo da face, porque a raquete fica
+paralela à palma. Assim o jogo sabe se a face está aberta ou fechada.
+
 ## Jogar com a mão
 
 No menu, **Jogar com: A mão**. Não precisa de raquete: a raquete virtual fica na sua
-palma. Na calibração, o jogo aprende a cor da sua pele pelo rosto e passa a seguir a
-mão em todos os quadros da câmera. O rosto e a outra mão ficam de fora da busca.
+palma, com o ângulo e o avanço da sua mão, medidos em 3D. Se a mão sumir por um
+instante, o jogo usa a cor da pele (aprendida pelo rosto) e o pulso até reencontrá-la.
 
-- A mão não tem uma face redonda para medir o ângulo. A face virtual fica levemente
-  aberta (17°), e o movimento decide o resto: escovar para cima fecha a face (topspin),
-  cortar para baixo abre (backspin).
-- O avanço para a mesa é medido pelo tamanho da mão na imagem.
+- Mão aberta e de frente para a câmera é como a IA enxerga melhor.
 - A mão na frente do rosto não é seguida pela cor: nesse trecho o jogo usa o pulso.
 - Fundo ou roupa da cor da pele confundem; a calibração avisa. Manga comprida ajuda.
 - Se a pele não puder ser aprendida (luz muito fraca ou branca), o jogo segue o pulso,
@@ -187,3 +200,5 @@ borrão e pouca luz (`cargo test --release reconhecimento -- --nocapture` mostra
 
 MoveNet Lightning (Google): Apache 2.0, `assets/LICENSE-movenet.txt`.
 Fonte Varela Round: OFL 1.1, `assets/LICENSE-fonte.txt`.
+MediaPipe Hand Landmarker e Palm Detection (Google), em ONNX por PINTO0309: Apache 2.0,
+`assets/LICENSE-hand.txt`.
