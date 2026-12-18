@@ -1,6 +1,6 @@
 [package]
 name = "padel-ar"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2021"
 description = "Padel em realidade aumentada: webcam + raquete de pingue-pongue"
 
@@ -13,11 +13,14 @@ zune-jpeg = "0.5"
 
 [profile.release]
 opt-level = 3
-lto = "off"
-codegen-units = 16
+lto = "thin"
+codegen-units = 4
 panic = "unwind"
 strip = true
 
 # Mesmo em debug, as dependências (IA, JPEG) precisam ser rápidas.
 [profile.dev.package."*"]
 opt-level = 3
+
+[build-dependencies]
+embed-resource = "3"
