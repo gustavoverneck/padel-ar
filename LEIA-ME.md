@@ -33,9 +33,11 @@ paralela à palma. Assim o jogo sabe se a face está aberta ou fechada.
 
 ## Jogar com a mão
 
-No menu, **Jogar com: A mão**. Não precisa de raquete: a raquete virtual fica na sua
-palma, com o ângulo e o avanço da sua mão, medidos em 3D. Se a mão sumir por um
-instante, o jogo usa a cor da pele (aprendida pelo rosto) e o pulso até reencontrá-la.
+No menu, **Jogar com: A mão**. Não precisa de raquete: a sua mão é a raquete. A face
+fica na palma, 30% maior que a raquete do nível, e segue o ângulo e o avanço da mão,
+medidos em 3D, com o ângulo amaciado (o pulso não gira como um cabo). Se a mão sumir
+por um instante, o jogo usa a cor da pele (aprendida pelo rosto) só perto de onde a mão
+estava, e o pulso, até reencontrá-la.
 
 - Mão aberta e de frente para a câmera é como a IA enxerga melhor.
 - A mão na frente do rosto não é seguida pela cor: nesse trecho o jogo usa o pulso.
