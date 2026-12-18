@@ -894,11 +894,17 @@ pub struct Bot {
     tilt: f32,
     brush: f32,
     fwd: f32,
+    swinging: bool,
 }
 
 impl Bot {
+    /// Avanço da raquete do robô, para a tela.
+    pub fn forward(&self) -> f32 {
+        if self.swinging { self.fwd } else { 0.0 }
+    }
+
     pub fn new(err: f32, delay: f64) -> Bot {
-        Bot { p: vec2(0.2, 1.0), err, delay, queue: VecDeque::new(), rng: 7, aim: Vec2::ZERO, goal: Vec2::ZERO, last: 0.0, smart: true, tilt: 0.35, brush: 0.0, fwd: 3.0 }
+        Bot { p: vec2(0.2, 1.0), err, delay, queue: VecDeque::new(), rng: 7, aim: Vec2::ZERO, goal: Vec2::ZERO, last: 0.0, smart: true, tilt: 0.35, brush: 0.0, fwd: 3.0, swinging: false }
     }
 
     /// Chamar a cada quadro; devolve as amostras que "chegaram" agora.
@@ -940,7 +946,8 @@ impl Bot {
             }
         }
         // Aproxima-se e, perto do contato, passa a raquete pela bola (~2 m/s).
-        if (-0.1..0.15).contains(&left) {
+        self.swinging = (-0.1..0.15).contains(&left);
+        if self.swinging {
             self.p = self.aim + vec2(-left * 1.2, -left * self.brush);
         } else {
             self.p += (self.aim - self.p) * (dt * 14.0).min(1.0);

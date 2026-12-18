@@ -33,6 +33,7 @@ pub struct Scene {
     table_still: Option<Builder>,
     /// Raquete de pingue-pongue em vez da de padel.
     paddle_style: bool,
+    paddle_z: f32,
     pub cam: Vec3,
     pub shirt: Color,
     pub racket_color: Color,
@@ -49,6 +50,7 @@ impl Scene {
             crowd: vec![],
             table_still: None,
             paddle_style: false,
+            paddle_z: 0.0,
             cam: vec3(0.0, 5.6, 17.4),
             shirt: SHIRT[0],
             racket_color: rgb(225, 60, 60),

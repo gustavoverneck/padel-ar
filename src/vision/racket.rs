@@ -343,8 +343,45 @@ impl RacketTracker {
         }
         let ok = count >= if blur { 24 } else { 14 };
         if ok {
-            let k = 1.0 / (count as f64 * (h as f64) * (h as f64));
-            self.shape = Some(Shape { cov: [(mom[0] * k) as f32, (mom[1] * k) as f32, (mom[2] * k) as f32] });
+            // Forma com borda suave: pixels da borda, meio raquete e meio fundo, contam
+            // pela fração de cor. É o que dá precisão abaixo de um pixel ao tamanho.
+            let (mut sw, mut m1, mut m2) = (0f64, [0f64; 2], [0f64; 3]);
+            let r2 = r * 1.15;
+            for y in (c.y - r2).max(0.0) as usize..((c.y + r2) as usize + 1).min(f.h) {
+                for x in (c.x - r2).max(0.0) as usize..((c.x + r2) as usize + 1).min(f.w) {
+                    // Só a borda colada à raquete, e com boa parte da cor: a pele da mão
+                    // e do rosto tem um pouco de vermelho e não pode entrar.
+                    let i = y * f.w + x;
+                    let touch = self.mask[i]
+                        || (x > 0 && self.mask[i - 1])
+                        || (x + 1 < f.w && self.mask[i + 1])
+                        || (y > 0 && self.mask[i - f.w])
+                        || (y + 1 < f.h && self.mask[i + f.w]);
+                    if !touch {
+                        continue;
+                    }
+                    let a = m.amount(&f.rgb[i * 3..]);
+                    let wgt = if self.mask[i] { 1.0 } else { ((a - 0.4) / 0.5).clamp(0.0, 1.0) as f64 };
+                    if wgt > 0.0 {
+                        let (dx, dy) = (x as f64 - c.x as f64, y as f64 - c.y as f64);
+                        sw += wgt;
+                        m1[0] += wgt * dx;
+                        m1[1] += wgt * dy;
+                        m2[0] += wgt * dx * dx;
+                        m2[1] += wgt * dy * dy;
+                        m2[2] += wgt * dx * dy;
+                    }
+                }
+            }
+            if sw > 8.0 {
+                let (ex, ey) = (m1[0] / sw, m1[1] / sw);
+                let k = 1.0 / ((h as f64) * (h as f64));
+                let cov = [(m2[0] / sw - ex * ex) * k, (m2[1] / sw - ey * ey) * k, (m2[2] / sw - ex * ey) * k];
+                self.shape = Some(Shape { cov: cov.map(|v| v as f32) });
+            } else {
+                let k = 1.0 / (count as f64 * (h as f64) * (h as f64));
+                self.shape = Some(Shape { cov: [(mom[0] * k) as f32, (mom[1] * k) as f32, (mom[2] * k) as f32] });
+            }
         }
         ok.then_some(c / h)
     }
@@ -464,6 +501,48 @@ pub mod tests {
             let o = tr.update(&frame(hand, t), Some(&body(hand, t)), &cal).unwrap();
             assert!(o.by_color && o.p.distance(hand) < 0.02, "quadro {i}: {:?} x {hand:?}", o.p);
         }
+    }
+
+    /// Câmera real suaviza a borda. Com contorno suave, o diâmetro sai com erro bem
+    /// menor que um pixel, mesmo com a raquete pequena na imagem.
+    #[test]
+    fn tamanho_abaixo_do_pixel() {
+        let (w, h) = (320usize, 240usize);
+        let disc = |c: Vec2, rad: f32| {
+            let mut rgb = vec![0u8; w * h * 3];
+            for y in 0..h {
+                for x in 0..w {
+                    let mut cov = 0.0;
+                    for sy in 0..4 {
+                        for sx in 0..4 {
+                            let q = vec2(x as f32 + (sx as f32 + 0.5) / 4.0, y as f32 + (sy as f32 + 0.5) / 4.0);
+                            cov += (q.distance(c) < rad) as u8 as f32 / 16.0;
+                        }
+                    }
+                    let n = ((x * 7 + y * 13) % 9) as f32 - 4.0;
+                    for k in 0..3 {
+                        let v = [185.0, 35.0, 40.0][k] * cov + 120.0 * (1.0 - cov) + n;
+                        rgb[(y * w + x) * 3 + k] = v.clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+            Frame { w, h, rgb, t: 0.0 }
+        };
+        let m = ColorModel::learn(&disc(vec2(200.0, 120.0), 12.0), vec2(200.0, 120.0) / 240.0, 0.03).unwrap();
+        let cal = Calib { color: Some(m), ..Default::default() };
+        let mut worst = 0.0f32;
+        for i in 0..20 {
+            let rad = 8.0 + i as f32 * 0.1;
+            let c = vec2(200.3 + i as f32 * 0.37, 120.6);
+            let mut tr = RacketTracker::default();
+            let mut f = disc(c, rad);
+            f.t = i as f64;
+            let o = tr.update(&f, None, &cal).unwrap();
+            let d = o.shape.unwrap().axes().0 * 240.0;
+            worst = worst.max((d / (2.0 * rad) - 1.0).abs());
+        }
+        println!("pior erro do diâmetro com raquete de 16-20 px: {:.1}%", worst * 100.0);
+        assert!(worst < 0.03);
     }
 
     #[test]

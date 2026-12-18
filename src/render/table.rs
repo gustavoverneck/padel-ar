@@ -6,7 +6,7 @@ use crate::game::table::{self as tt, Phase, TableGame};
 use crate::game::{Level, Player};
 use macroquad::prelude::*;
 
-pub const EYE: Vec3 = vec3(0.0, 1.45, 2.95);
+pub const EYE: Vec3 = vec3(0.0, 1.85, 3.1);
 
 fn build() -> Builder {
     let mut m = Builder::default();
@@ -70,7 +70,7 @@ fn build() -> Builder {
 
 impl Scene {
     /// `paddle`: sua raquete no plano (posição, velocidade), já prevista para agora.
-    pub fn draw_table(&mut self, g: &TableGame, paddle: Option<(Vec2, Vec3)>, dt: f32, detail: bool, target: Option<RenderTarget>) {
+    pub fn draw_table(&mut self, g: &TableGame, paddle: Option<(Vec2, Vec3, f32)>, dt: f32, detail: bool, target: Option<RenderTarget>) {
         if self.table_still.is_none() {
             self.table_still = Some(build());
         }
@@ -126,8 +126,10 @@ impl Scene {
             }
         }
 
-        if let Some((pp, n)) = paddle {
-            let o = vec3(pp.x, pp.y, tt::PLANE);
+        if let Some((pp, n, forward)) = paddle {
+            // O avanço aparece: a raquete se projeta para a mesa quando você avança.
+            self.paddle_z += ((forward * 0.07).clamp(-0.08, 0.30) - self.paddle_z) * (dt * 18.0).min(1.0);
+            let o = vec3(pp.x, pp.y, tt::PLANE - self.paddle_z);
             // Eixos da face inclinada: a raquete na tela mostra o ângulo que a câmera mediu.
             let fu = n.cross(Vec3::Y).normalize_or(Vec3::X);
             let fu = if fu.x < 0.0 { -fu } else { fu };
@@ -153,9 +155,9 @@ impl Scene {
 
         set_camera(&Camera3D {
             position: EYE,
-            target: vec3(0.0, 0.80, -0.8),
+            target: vec3(0.0, 0.72, -0.9),
             up: Vec3::Y,
-            fovy: 48f32.to_radians(),
+            fovy: 50f32.to_radians(),
             z_near: 0.2,
             z_far: 60.0,
             render_target: target,

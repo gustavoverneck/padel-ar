@@ -190,7 +190,7 @@ fn table_point(body_x: f32, rk: Vec2) -> Vec2 {
 }
 
 /// Raquete na tela: posição no plano, inclinação, eixo e velocidade (para a face).
-type Shown = (Vec2, f32, Vec2, Vec2, bool);
+type Shown = (Vec2, f32, Vec2, Vec2, bool, f32);
 
 /// Amostras novas da raquete (com o instante de captura) e a raquete prevista para agora.
 fn table_input(v: &Vision, last: &mut f64, est: &mut vision::paddle::PaddleEstimator) -> (Vec<Sample>, Option<Shown>, bool) {
@@ -205,6 +205,7 @@ fn table_input(v: &Vision, last: &mut f64, est: &mut vision::paddle::PaddleEstim
         table_point(body_x, vec2(r.x, -r.y))
     };
     let mut samples = vec![];
+    est.arm(&b, cal.right_handed);
     for o in t.paddle.iter().filter(|o| o.t > *last) {
         let pose = est.update(o, s);
         samples.push(Sample { t: o.t, p: map(o.p), tilt: pose.tilt, axis: vec2(pose.axis.x, pose.axis.y), forward: pose.forward, signed: false });
@@ -215,7 +216,7 @@ fn table_input(v: &Vision, last: &mut f64, est: &mut vision::paddle::PaddleEstim
     let vel = t.racket.map_or(Vec2::ZERO, |r| vec2(r.v.x, -r.v.y) / s * 0.42);
     let shown = vision::arms_at(&t, cal.right_handed, now)
         .racket
-        .map(|r| (table_point(body_x, r), est.tilt(), est.axis(), vel, false));
+        .map(|r| (table_point(body_x, r), est.tilt(), est.axis(), vel, false, est.forward()));
     let up = t.racket.is_some_and(|r| now - r.t < 0.4 && raised(&b, r.p));
     (samples, shown, up)
 }
@@ -259,6 +260,22 @@ fn hud_table(ui: &Ui, g: &TableGame) {
         let spin = if c.spin > 60.0 { " · topspin" } else if c.spin < -60.0 { " · backspin" } else { "" };
         ui.banner(&format!("{s}  {:.0} km/h{spin}", c.speed * 3.6), h * 0.40 - c.age * 40.0 * k, 30.0, col);
     }
+}
+
+/// Barra de avanço: mostra que a câmera está vendo o movimento em direção à mesa.
+fn forward_meter(ui: &Ui, fwd: f32) {
+    let k = u();
+    let (x, y, w, h) = (screen_width() - 64.0 * k, screen_height() * 0.30, 22.0 * k, screen_height() * 0.40);
+    rounded(x - 6.0 * k, y - 34.0 * k, w + 12.0 * k, h + 70.0 * k, 14.0 * k, Color::new(1.0, 1.0, 1.0, 0.85));
+    draw_rectangle(x, y, w, h, Color::new(0.85, 0.9, 0.96, 1.0));
+    let f = (fwd / 5.0).clamp(-0.2, 1.0);
+    let c = if f > 0.6 { ORANGE } else if f > 0.2 { GREEN } else { BLUE };
+    let zero = y + h * (1.0 / 1.2);
+    let top = zero - f * h / 1.2;
+    draw_rectangle(x, top.min(zero), w, (zero - top).abs(), c);
+    draw_line(x - 3.0 * k, zero, x + w + 3.0 * k, zero, 2.0 * k, INK);
+    ui.text("avanço", x + w * 0.5, y - 12.0 * k, 15.0, 0.5, INK);
+    ui.text(&format!("{:.1}", fwd.max(0.0)), x + w * 0.5, y + h + 24.0 * k, 17.0, 0.5, INK);
 }
 
 fn hud(ui: &Ui, g: &Game) {
@@ -394,7 +411,7 @@ async fn main() {
                     if matches!(tg.phase, tt::Phase::Finished { .. }) {
                         tg = table_demo();
                     }
-                    let face = Some((bot.p, tt::face_normal(0.35, Vec2::Y, Vec2::ZERO, 1.0, bot.p.x, false)));
+                    let face = Some((bot.p, tt::face_normal(0.35, Vec2::Y, Vec2::ZERO, 1.0, bot.p.x, false), bot.forward()));
                     render_world(&quality, tgt, |d, t| scene.draw_table(&tg, face, dt, d, t));
                 }
 
@@ -586,7 +603,7 @@ async fn main() {
                             mouse_paddle = Some(p);
                             let axis = vec2(0.0, if *tilt >= 0.0 { 1.0 } else { -1.0 });
                             let s = Sample { t: now, p, tilt: tilt.abs(), axis, forward: 0.0, signed: true };
-                            (vec![s], Some((p, tilt.abs(), axis, vel, true)), false)
+                            (vec![s], Some((p, tilt.abs(), axis, vel, true, 0.0)), false)
                         }
                     };
                     if vis.is_some() {
@@ -606,9 +623,12 @@ async fn main() {
                         audio.play(e);
                     }
                     let _ = mouse_paddle;
-                    let face = shown.map(|(p, tilt, axis, vel, signed)| (p, tt::face_normal(tilt, axis, vel, tg.live.ball.p.y, p.x, signed)));
+                    let face = shown.map(|(p, tilt, axis, vel, signed, fwd)| (p, tt::face_normal(tilt, axis, vel, tg.live.ball.p.y, p.x, signed), fwd));
                     render_world(&quality, tgt, |d, t| scene.draw_table(&tg, face, dt, d, t));
                     hud_table(&ui, &tg);
+                    if let Some((_, _, _, _, _, fwd)) = shown {
+                        forward_meter(&ui, fwd);
+                    }
                     up
                 };
                 let k = u();

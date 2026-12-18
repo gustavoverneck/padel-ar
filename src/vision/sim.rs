@@ -264,3 +264,32 @@ fn mao_acompanha_sem_atraso() {
     println!("erro médio do punho: {new:.1} cm (pose pura: {raw:.1} cm)");
     assert!(new < raw * 0.7);
 }
+
+/// Raquete andando só para os lados, com borrão: o avanço medido deve ficar perto de zero.
+#[test]
+fn movimento_lateral_nao_vira_avanco() {
+    for (fps, shutter) in [(30.0, 0.3), (30.0, 0.95), (60.0, 0.5)] {
+        let sc = Scenario { fps, shutter, stroke: 0.3 };
+        let cal = calib();
+        let mut tracker = racket::RacketTracker::default();
+        let mut est = super::paddle::PaddleEstimator::default();
+        let (mut sum, mut worst, mut n) = (0.0f32, 0.0f32, 0);
+        for i in 0..(CYCLE * 6.0 * fps) as usize {
+            let t = i as f64 / fps;
+            let pose = body(t - 0.045, 0.3);
+            let Some(r) = tracker.update(&render(t, &sc), Some(&pose), &cal) else { continue };
+            if !r.by_color {
+                continue;
+            }
+            let f = est.update(&r, S).forward;
+            if t > 1.0 {
+                sum += f * f;
+                worst = worst.max(f.abs());
+                n += 1;
+            }
+        }
+        let rms = (sum / n as f32).sqrt();
+        println!("{fps} fps, exposição {shutter}: avanço falso médio {rms:.2} m/s, pior {worst:.2}");
+        assert!(rms < 0.6, "{rms}");
+    }
+}
