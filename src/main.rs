@@ -189,7 +189,8 @@ fn table_point(body_x: f32, rk: Vec2) -> Vec2 {
     vec2(body_x * 0.9 + rk.x * 0.42, 1.12 + rk.y * 0.40)
 }
 
-/// Raquete na tela: posição no plano, inclinação, eixo e velocidade (para a face).
+/// Raquete na tela: posição no plano, inclinação, eixo, velocidade (para a face),
+/// sentido conhecido e avanço à frente do corpo (m).
 type Shown = (Vec2, f32, Vec2, Vec2, bool, f32);
 
 /// Estado da leitura da raquete/mão entre quadros.
@@ -198,9 +199,52 @@ struct TableInput {
     last: f64,
     last_hand: f64,
     est: vision::paddle::PaddleEstimator,
-    hand_depth: vision::paddle::DepthFilter,
-    /// Normal da palma suavizada (modo mão).
-    hand_n: Option<Vec3>,
+    /// Avanço do braço no referencial do corpo.
+    reach: vision::reach::Reach,
+    /// Normal da palma suavizada (modo mão) e quando foi vista.
+    hand_n: Option<(f64, Vec3)>,
+}
+
+/// O que a tela mostra da sua raquete: suavizado, sem piscar quando a visão perde a
+/// mão por um instante e sem a face virar de lado a cada quadro.
+#[derive(Default)]
+struct PaddleView {
+    p: vision::OneEuro,
+    n: Option<Vec3>,
+    reach: f32,
+    seen: f64,
+    flip: Option<f64>,
+    last: Option<Vec2>,
+}
+
+impl PaddleView {
+    fn update(&mut self, now: f64, dt: f32, got: Option<(Vec2, Vec3, f32)>) -> Option<(Vec2, Vec3, f32)> {
+        let Some((p, n, reach)) = got else {
+            // Some por um instante: fica onde estava (até meio segundo).
+            return self.last.filter(|_| now - self.seen < 0.5).map(|p| (p, self.n.unwrap_or(Vec3::NEG_Z), self.reach));
+        };
+        if now - self.seen > 0.5 {
+            self.p.reset();
+            self.n = None;
+            self.reach = reach;
+        }
+        let p = self.p.update(now, p);
+        let cur = self.n.unwrap_or(n);
+        // Face virando para o outro lado: só vale se durar mais que um piscar.
+        let target = if n.dot(cur) < 0.0 {
+            let since = *self.flip.get_or_insert(now);
+            if now - since < 0.12 { cur } else { n }
+        } else {
+            self.flip = None;
+            n
+        };
+        let a = 1.0 - (-dt * 22.0).exp();
+        self.n = Some(cur.lerp(target, a).normalize_or(target));
+        self.reach += (reach - self.reach) * (1.0 - (-dt * 25.0).exp());
+        self.seen = now;
+        self.last = Some(p);
+        Some((p, self.n.unwrap(), self.reach))
+    }
 }
 
 /// Jogando com a mão, a mão é a raquete: face do tamanho da raquete do nível fácil
@@ -227,8 +271,8 @@ fn face_from(n: Vec3) -> (f32, Vec2) {
 }
 
 /// Amostras novas da raquete (com o instante de captura) e a raquete prevista para agora.
-/// A mão em 3D (MediaPipe), quando vista, dá o ângulo com sentido; jogando com a mão,
-/// também a posição e o avanço.
+/// A mão em 3D (MediaPipe), quando vista, dá o ângulo com sentido. O avanço vem do
+/// braço inteiro, no referencial do corpo (vale com a câmera em qualquer ângulo).
 fn table_input(v: &Vision, st: &mut TableInput) -> (Vec<Sample>, Option<Shown>, bool) {
     let t = v.shared.track.lock().unwrap();
     let cal = *v.shared.calib.lock().unwrap();
@@ -242,28 +286,41 @@ fn table_input(v: &Vision, st: &mut TableInput) -> (Vec<Sample>, Option<Shown>, 
     };
     let hand_mode = st.est.hand;
     let mut samples = vec![];
-    // Mão 3D: ângulo de verdade (aberta ou fechada) e distância pelo tamanho.
+    // Mão 3D: ângulo de verdade (aberta ou fechada).
     let fresh_hand = t.hand.filter(|h| now - h.t < 0.2 && h.score > 0.6);
     for h in t.hands.iter().filter(|h| h.t > st.last_hand && h.score > 0.6) {
-        st.hand_depth.update(h.t, vision::paddle::distance(vision::hand::HAND_SIZE, h.size()));
         let n = h.normal();
-        st.hand_n = Some(st.hand_n.filter(|_| hand_mode).map_or(n, |m| m.lerp(n, 0.5).normalize_or(n)));
+        let m = st.hand_n.filter(|m| hand_mode && h.t - m.0 < 0.5).map_or(n, |m| m.1.lerp(n, 0.5).normalize_or(n));
+        st.hand_n = Some((h.t, m));
     }
     if let Some(l) = t.hands.back() {
         st.last_hand = st.last_hand.max(l.t);
     }
+    // Avanço: a cada pose nova, com a mão do mesmo instante (se vista) para dizer se
+    // o braço vai para a frente ou para trás.
+    if b.t > st.reach.t {
+        let cue = t
+            .hands
+            .iter()
+            .filter(|h| h.score > 0.6 && (h.t - b.t).abs() < 0.08)
+            .min_by(|x, y| (x.t - b.t).abs().total_cmp(&(y.t - b.t).abs()))
+            .map(|h| vision::reach::HandCue { wrist: h.pts[0].truncate(), size: h.size() });
+        // Ponto que bate: palma (7 cm além do punho) ou centro da raquete (17 cm).
+        st.reach.update(&b, cal.right_handed, cue, if hand_mode { 0.07 } else { 0.17 });
+    }
     st.est.arm(&b, cal.right_handed);
-    // Modo mão: a marca já é a palma filtrada, a cada quadro da câmera.
-    let palm_face = st.hand_n.filter(|_| hand_mode && fresh_hand.is_some()).map(hand_face);
+    // Modo mão: a marca já é a palma filtrada, a cada quadro da câmera; o ângulo fica
+    // valendo meio segundo se a IA da mão piscar.
+    let palm_face = st.hand_n.filter(|m| hand_mode && now - m.0 < 0.5).map(|m| hand_face(m.1));
     for o in t.paddle.iter().filter(|o| o.t > st.last) {
+        let (reach, forward) = (st.reach.at(o.t), st.reach.vel);
         if hand_mode {
-            if let Some((tilt, axis)) = palm_face {
-                samples.push(Sample { t: o.t, p: map(o.p), tilt, axis, forward: st.hand_depth.forward, signed: true });
-            }
+            let (tilt, axis) = palm_face.unwrap_or((0.0, Vec2::Y));
+            samples.push(Sample { t: o.t, p: map(o.p), tilt, axis, forward, signed: true, reach });
             continue;
         }
         let pose = st.est.update(o, s);
-        let mut smp = Sample { t: o.t, p: map(o.p), tilt: pose.tilt, axis: pose.axis, forward: pose.forward, signed: false };
+        let mut smp = Sample { t: o.t, p: map(o.p), tilt: pose.tilt, axis: pose.axis, forward, signed: false, reach };
         if let Some(h) = fresh_hand {
             // Com a raquete na mão, a face fica paralela à palma.
             (smp.tilt, smp.axis) = face_from(h.normal());
@@ -276,19 +333,18 @@ fn table_input(v: &Vision, st: &mut TableInput) -> (Vec<Sample>, Option<Shown>, 
     }
     samples.sort_by(|a, b| a.t.total_cmp(&b.t));
     let vel = t.racket.map_or(Vec2::ZERO, |r| vec2(r.v.x, -r.v.y) / s * 0.42);
-    let shown = match (fresh_hand, hand_mode) {
-        (Some(h), true) => {
-            let (tilt, axis) = palm_face.unwrap_or_else(|| hand_face(h.normal()));
-            let p = t.racket.filter(|r| now - r.t < 0.2).map_or(h.palm(), |r| r.p);
-            Some((map(p), tilt, axis, vel, true, st.hand_depth.forward))
-        }
-        (Some(h), false) => {
-            let (tilt, axis) = face_from(h.normal());
-            vision::arms_at(&t, cal.right_handed, now).racket.map(|r| (table_point(body_x, r), tilt, axis, vel, true, st.est.forward()))
-        }
-        _ => vision::arms_at(&t, cal.right_handed, now)
-            .racket
-            .map(|r| (table_point(body_x, r), st.est.tilt(), st.est.axis(), vel, false, st.est.forward())),
+    let reach = st.reach.at(now);
+    let shown = if hand_mode {
+        // Sempre pelo mesmo caminho: a marca da palma; sem ela, o punho.
+        let (tilt, axis) = palm_face.unwrap_or((0.0, Vec2::Y));
+        let p = t.racket.filter(|r| now - r.t < 0.25).map(|r| map(r.p)).or_else(|| vision::arms_at(&t, cal.right_handed, now).racket.map(|r| table_point(body_x, r)));
+        p.map(|p| (p, tilt, axis, vel, true, reach))
+    } else {
+        let face = fresh_hand.map(|h| face_from(h.normal()));
+        vision::arms_at(&t, cal.right_handed, now).racket.map(|r| match face {
+            Some((tilt, axis)) => (table_point(body_x, r), tilt, axis, vel, true, reach),
+            None => (table_point(body_x, r), st.est.tilt(), st.est.axis(), vel, false, reach),
+        })
     };
     let up = t.racket.is_some_and(|r| now - r.t < 0.4 && raised(&b, r.p))
         || fresh_hand.is_some_and(|h| raised(&b, h.palm()));
@@ -337,19 +393,22 @@ fn hud_table(ui: &Ui, g: &TableGame) {
 }
 
 /// Barra de avanço: mostra que a câmera está vendo o movimento em direção à mesa.
-fn forward_meter(ui: &Ui, fwd: f32) {
+/// Quanto o braço está à frente do corpo (0 a 60 cm). A faixa verde é o avanço em que
+/// a raquete fica no plano de rebatida.
+fn forward_meter(ui: &Ui, reach: f32) {
     let k = u();
     let (x, y, w, h) = (screen_width() - 64.0 * k, screen_height() * 0.30, 22.0 * k, screen_height() * 0.40);
     rounded(x - 6.0 * k, y - 34.0 * k, w + 12.0 * k, h + 70.0 * k, 14.0 * k, Color::new(1.0, 1.0, 1.0, 0.85));
     draw_rectangle(x, y, w, h, Color::new(0.85, 0.9, 0.96, 1.0));
-    let f = (fwd / 5.0).clamp(-0.2, 1.0);
-    let c = if f > 0.6 { ORANGE } else if f > 0.2 { GREEN } else { BLUE };
-    let zero = y + h * (1.0 / 1.2);
-    let top = zero - f * h / 1.2;
-    draw_rectangle(x, top.min(zero), w, (zero - top).abs(), c);
-    draw_line(x - 3.0 * k, zero, x + w + 3.0 * k, zero, 2.0 * k, INK);
-    ui.text("avanço", x + w * 0.5, y - 12.0 * k, 15.0, 0.5, INK);
-    ui.text(&format!("{:.1}", fwd.max(0.0)), x + w * 0.5, y + h + 24.0 * k, 17.0, 0.5, INK);
+    let to_y = |r: f32| y + h - (r / 0.6).clamp(0.0, 1.0) * h;
+    let mid = to_y(tt::REACH0);
+    draw_rectangle(x, to_y(tt::REACH0 + 0.08), w, to_y(tt::REACH0 - 0.08) - to_y(tt::REACH0 + 0.08), Color::new(0.6, 0.85, 0.6, 0.6));
+    let top = to_y(reach);
+    let c = if reach > tt::REACH0 + 0.08 { ORANGE } else if reach > tt::REACH0 - 0.08 { GREEN } else { BLUE };
+    draw_rectangle(x + w * 0.2, top, w * 0.6, y + h - top, c);
+    draw_line(x - 3.0 * k, mid, x + w + 3.0 * k, mid, 2.0 * k, INK);
+    ui.text("braço", x + w * 0.5, y - 12.0 * k, 15.0, 0.5, INK);
+    ui.text(&format!("{:.0} cm", (reach * 100.0).max(0.0)), x + w * 0.5, y + h + 24.0 * k, 17.0, 0.5, INK);
 }
 
 fn hud(ui: &Ui, g: &Game) {
@@ -413,6 +472,7 @@ async fn main() {
     let mut mouse_paddle: Option<Vec2> = None;
     let mut mouse_tilt = 0.3f32;
     let mut tin = TableInput::default();
+    let mut paddle_view = PaddleView::default();
     let mut vis: Option<Vision> = None;
     let mut cal = Calibration::new(set.hand);
     let mut cam = Preview::default();
@@ -623,6 +683,7 @@ async fn main() {
                     tg = new_table(&set, vis.is_some());
                     tg.lag = set.lag_ms as f64 / 1000.0;
                     tin = TableInput { last: vision::now(), last_hand: vision::now(), ..Default::default() };
+                    paddle_view = PaddleView::default();
                     tin.est.hand = set.hand;
                     v.shared.track.lock().unwrap().swings.clear();
                     audio.one(&audio.ok, 0.6);
@@ -683,8 +744,8 @@ async fn main() {
                             let vel = mouse_paddle.map_or(Vec2::ZERO, |q| (p - q) / dt.max(1e-3));
                             mouse_paddle = Some(p);
                             let axis = vec2(0.0, if *tilt >= 0.0 { 1.0 } else { -1.0 });
-                            let s = Sample { t: now, p, tilt: tilt.abs(), axis, forward: 0.0, signed: true };
-                            (vec![s], Some((p, tilt.abs(), axis, vel, true, 0.0)), false)
+                            let s = Sample { t: now, p, tilt: tilt.abs(), axis, forward: 0.0, signed: true, reach: tt::REACH0 };
+                            (vec![s], Some((p, tilt.abs(), axis, vel, true, tt::REACH0)), false)
                         }
                     };
                     if vis.is_some() {
@@ -704,11 +765,12 @@ async fn main() {
                         audio.play(e);
                     }
                     let _ = mouse_paddle;
-                    let face = shown.map(|(p, tilt, axis, vel, signed, fwd)| (p, tt::face_normal(tilt, axis, vel, tg.live.ball.p.y, p.x, signed), fwd));
+                    let face = shown.map(|(p, tilt, axis, vel, signed, reach)| (p, tt::face_normal(tilt, axis, vel, tg.live.ball.p.y, p.x, signed), reach));
+                    let face = paddle_view.update(now, dt, face);
                     render_world(&quality, tgt, |d, t| scene.draw_table(&tg, face, dt, d, t));
                     hud_table(&ui, &tg);
-                    if let Some((_, _, _, _, _, fwd)) = shown {
-                        forward_meter(&ui, fwd);
+                    if let Some((_, _, reach)) = face {
+                        forward_meter(&ui, reach);
                     }
                     up
                 };

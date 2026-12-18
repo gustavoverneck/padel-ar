@@ -171,13 +171,24 @@ pub struct Sample {
     pub forward: f32,
     /// O sentido do eixo é conhecido (mouse); na câmera, não.
     pub signed: bool,
+    /// Quanto a raquete está à frente do corpo, em metros (REACH0 = braço meio estendido).
+    pub reach: f32,
 }
 
 impl Sample {
     #[allow(dead_code)]
     pub fn flat(t: f64, p: Vec2) -> Sample {
-        Sample { t, p, tilt: 0.0, axis: Vec2::Y, forward: 0.0, signed: true }
+        Sample { t, p, tilt: 0.0, axis: Vec2::Y, forward: 0.0, signed: true, reach: REACH0 }
     }
+}
+
+/// Avanço "normal" (braço meio estendido): a raquete fica no plano de rebatida.
+pub const REACH0: f32 = 0.30;
+
+/// Profundidade (z) da sua raquete para um avanço: braço esticado pega a bola antes,
+/// recolhido pega depois.
+pub fn paddle_plane(reach: f32) -> f32 {
+    (PLANE + REACH0 - reach).clamp(PLANE - 0.40, PLANE + 0.30)
 }
 
 /// Normal da face (aponta para a mesa, -z). A câmera não diz se a face está aberta ou
@@ -277,6 +288,8 @@ pub struct TableGame {
     pub t: f32,
     /// Onde e quando a bola vai cruzar o seu plano (ajuda visual e robô da demonstração).
     pub crossing: Option<(f32, Vec3, Vec3)>,
+    /// Caminho previsto da bola depois do quique do seu lado (tempo, posição).
+    pub path: Vec<(f32, Vec3)>,
     /// Raio da raquete, em metros: o tamanho do acerto.
     pub radius: f32,
     pub contact: Option<Contact>,
@@ -331,6 +344,7 @@ impl TableGame {
             message: String::new(),
             t: 0.0,
             crossing: None,
+            path: Vec::new(),
             radius: level.table_radius(),
             contact: None,
             rally: 0,
@@ -390,6 +404,7 @@ impl TableGame {
         self.history.clear();
         self.trail.clear();
         self.crossing = None;
+        self.path.clear();
         self.plan = None;
         self.pending = None;
         self.miss = None;
@@ -487,6 +502,7 @@ impl TableGame {
             x.tilt = p0.tilt + (s.tilt - p0.tilt) * f;
             x.axis = p0.axis.lerp(s.axis, f).normalize_or(s.axis);
             x.forward = p0.forward + (s.forward - p0.forward) * f;
+            x.reach = p0.reach + (s.reach - p0.reach) * f;
             (x, vel + accel * (f - 0.5) * dt as f32)
         };
         match self.phase {
@@ -507,11 +523,13 @@ impl TableGame {
                 if a.hitter != 1 || b.hitter != 1 {
                     return;
                 }
-                let (za, zb) = (a.ball.p.z, b.ball.p.z);
-                if !(za < PLANE && zb >= PLANE) {
+                // A bola encontra a raquete onde ela está: o plano anda com o braço.
+                let (pa, pb) = (paddle_plane(p0.reach), paddle_plane(s.reach));
+                let (ga, gb) = (a.ball.p.z - pa, b.ball.p.z - pb);
+                if !(ga < 0.0 && gb >= 0.0) {
                     return;
                 }
-                let f = (PLANE - za) / (zb - za);
+                let f = ga / (ga - gb);
                 let bp = a.ball.p.lerp(b.ball.p, f);
                 if b.bounces == 0 {
                     return; // vinha para fora: nem precisa rebater
@@ -588,7 +606,7 @@ impl TableGame {
     fn player_hit(&mut self, at: f32, bp: Vec3, ball_v: Vec3, s: Sample, vel: Vec2, off: Vec2) {
         let serve = matches!(self.phase, Phase::Serve { .. });
         let mut st = if serve { self.live } else { self.live_at(at).unwrap_or(self.live) };
-        let from = vec3(bp.x, bp.y, PLANE - 0.005);
+        let from = vec3(bp.x, bp.y, if serve { PLANE } else { bp.z } - 0.005);
         let edge = off.length();
         let n = face_normal(s.tilt, s.axis, vel, bp.y, bp.x, s.signed);
         let vp = vec3(vel.x, vel.y, -s.forward);
@@ -630,6 +648,7 @@ impl TableGame {
         self.pending = None;
         self.miss = None;
         self.crossing = None;
+        self.path.clear();
         self.rally += 1;
         self.stats.1 += !serve as u32;
         if !serve && !self.cross_seen {
@@ -654,6 +673,36 @@ impl TableGame {
     // ------------------------------------------------------------- adversário
 
     /// Onde a bola cruza o plano `z` depois de quicar uma vez do lado dele.
+    /// Onde a bola vai passar pela profundidade `z` (para a ajuda visual).
+    pub fn cross_at(&self, z: f32) -> Option<(f32, Vec3)> {
+        self.path.windows(2).find(|w| w[0].1.z < z && w[1].1.z >= z).map(|w| {
+            let f = (z - w[0].1.z) / (w[1].1.z - w[0].1.z);
+            (w[0].0 + (w[1].0 - w[0].0) * f, w[0].1.lerp(w[1].1, f))
+        })
+    }
+
+    fn predict_path(&self) -> Vec<(f32, Vec3)> {
+        let mut b = self.live.ball;
+        let mut out = Vec::new();
+        let mut bounced = false;
+        let mut t = self.t;
+        for _ in 0..900 {
+            match b.step() {
+                Some(Ev::Table(k)) if k == side(PLANE) && !bounced => bounced = true,
+                Some(_) => break,
+                None => {}
+            }
+            t += DT;
+            if bounced {
+                out.push((t, b.p));
+                if b.p.z > PLANE + 0.4 {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
     fn cross(&self, plane: f32) -> Option<(f32, Vec3, Vec3)> {
         let mut b = self.live.ball;
         let s = side(plane);
@@ -713,6 +762,7 @@ impl TableGame {
         self.rally += 1;
         self.sfx.push(Sfx::Hit(0.5));
         self.crossing = self.cross(PLANE);
+        self.path = self.predict_path();
         self.cross_seen = false;
         self.stats.0 += self.crossing.is_some() as u32;
         self.plan = None;
@@ -800,6 +850,7 @@ impl TableGame {
             self.ai.cheer = 1.6;
         }
         self.crossing = None;
+        self.path.clear();
         self.plan = None;
         self.phase = Phase::Over { wait: if won == Won::Point { 1.4 } else { 2.6 }, won, team };
     }
@@ -895,6 +946,9 @@ pub struct Bot {
     brush: f32,
     fwd: f32,
     swinging: bool,
+    /// Avanço do braço (m) e se o robô mira onde a bola passa nessa profundidade.
+    pub reach: f32,
+    pub reads_depth: bool,
 }
 
 impl Bot {
@@ -904,7 +958,7 @@ impl Bot {
     }
 
     pub fn new(err: f32, delay: f64) -> Bot {
-        Bot { p: vec2(0.2, 1.0), err, delay, queue: VecDeque::new(), rng: 7, aim: Vec2::ZERO, goal: Vec2::ZERO, last: 0.0, smart: true, tilt: 0.35, brush: 0.0, fwd: 3.0, swinging: false }
+        Bot { p: vec2(0.2, 1.0), err, delay, queue: VecDeque::new(), rng: 7, aim: Vec2::ZERO, goal: Vec2::ZERO, last: 0.0, smart: true, tilt: 0.35, brush: 0.0, fwd: 3.0, swinging: false, reach: REACH0, reads_depth: true }
     }
 
     /// Chamar a cada quadro; devolve as amostras que "chegaram" agora.
@@ -913,7 +967,12 @@ impl Bot {
             self.rng = self.rng.wrapping_mul(1103515245).wrapping_add(12345);
             ((self.rng >> 8) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0
         };
-        let (target, left) = match (g.phase, g.crossing) {
+        let at_depth = (self.reads_depth && self.reach != REACH0).then(|| g.cross_at(paddle_plane(self.reach))).flatten();
+        let crossing = match at_depth {
+            Some((t, p)) => g.crossing.map(|c| (t, p, c.2)),
+            None => g.crossing,
+        };
+        let (target, left) = match (g.phase, crossing) {
             (Phase::Serve { .. }, _) if g.server() == 0 => {
                 let b = g.live.ball.p;
                 (vec2(b.x, b.y), -((now * 1.3).fract() as f32 - 0.5) * 0.4)
@@ -956,7 +1015,7 @@ impl Bot {
             self.last = now;
             // Golpe de verdade: face aberta ~20° e raquete avançando para a mesa.
             let forward = if (-0.1..0.15).contains(&left) { self.fwd } else { 0.0 };
-            self.queue.push_back(Sample { t: now, p: self.p, tilt: self.tilt, axis: Vec2::Y, forward, signed: false });
+            self.queue.push_back(Sample { t: now, p: self.p, tilt: self.tilt, axis: Vec2::Y, forward, signed: false, reach: self.reach });
         }
         let mut out = vec![];
         while self.queue.front().is_some_and(|s| now - s.t >= self.delay) {
@@ -1023,6 +1082,33 @@ mod tests {
             println!("{lv:?}, erro {:.0} cm, câmera {:.0} ms, compensação errada {:.0} ms: {h}/{c} = {:.0}%, games {games:?}", err * 100.0, delay * 1000.0, lag * 1000.0, r * 100.0);
             assert!(c >= 8 && r >= min && r <= max, "{r}");
         }
+    }
+
+    /// A profundidade importa: com o braço esticado a bola é pega antes, mais alta ou
+    /// mais baixa. Quem mira onde ela passa nessa profundidade acerta; quem mira onde
+    /// ela passaria no plano de sempre erra mais.
+    #[test]
+    fn profundidade_do_braco_conta() {
+        let run = |reach: f32, reads: bool| {
+            let mut g = TableGame::new(Level::Hard, 1, false, 99);
+            g.lag = 0.0;
+            let mut bot = Bot::new(0.02, 0.0);
+            bot.reach = reach;
+            bot.reads_depth = reads;
+            for i in 0..60 * 60 * 15 {
+                let now = i as f64 / 60.0;
+                let s = bot.step(&g, now, 1.0 / 60.0);
+                g.update(1.0 / 60.0, now, &s);
+                if g.stats.1 >= 40 || matches!(g.phase, Phase::Finished { .. }) {
+                    break;
+                }
+            }
+            g.stats.1 as f32 / g.stats.0.max(1) as f32
+        };
+        let (near, far_ok, far_blind) = (run(REACH0, true), run(0.62, true), run(0.62, false));
+        println!("braço normal: {:.0}%, esticado mirando certo: {:.0}%, esticado mirando no plano de sempre: {:.0}%", near * 100.0, far_ok * 100.0, far_blind * 100.0);
+        assert!(near > 0.8 && far_ok > 0.8, "{near} {far_ok}");
+        assert!(far_blind < far_ok - 0.2, "{far_blind}");
     }
 
     /// O ângulo importa: quem ajusta a face para cada bola acerta a mesa; quem segura

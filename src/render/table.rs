@@ -69,7 +69,7 @@ fn build() -> Builder {
 }
 
 impl Scene {
-    /// `paddle`: sua raquete no plano (posição, velocidade), já prevista para agora.
+    /// `paddle`: sua raquete (posição no plano, normal da face, avanço do braço em m).
     pub fn draw_table(&mut self, g: &TableGame, paddle: Option<(Vec2, Vec3, f32)>, dt: f32, detail: bool, target: Option<RenderTarget>) {
         if self.table_still.is_none() {
             self.table_still = Some(build());
@@ -115,21 +115,38 @@ impl Scene {
         let net = Color::new(0.10, 0.16, 0.30, 0.38);
         self.clear.quad([vec3(-nw, tt::TOP, 0.0), vec3(nw, tt::TOP, 0.0), vec3(nw, tt::TOP + tt::NET, 0.0), vec3(-nw, tt::TOP + tt::NET, 0.0)], Vec3::Z, net);
 
-        // Ajuda: o círculo mostra onde a bola vai passar pela sua raquete.
-        if let (Phase::Rally, Some((t, p, _)), 1) = (g.phase, g.crossing, g.live.hitter) {
+        // Ajuda: o círculo mostra onde a bola vai passar pela sua raquete, na
+        // profundidade em que a raquete está agora.
+        let zp = paddle.map_or(tt::PLANE, |q| tt::paddle_plane(q.2));
+        let cross = g.cross_at(zp).map(|(t, p)| (t, p)).or(g.crossing.map(|c| (c.0, c.1)));
+        if let (Phase::Rally, Some((t, p)), 1) = (g.phase, cross, g.live.hitter) {
             let left = (t - g.t) / 0.85;
             let show = match g.level { Level::Easy => 1.0, Level::Normal => 0.45, Level::Hard => 0.0 };
             if left < show && left > -0.05 {
                 let a = (1.0 - left / show.max(0.01)).clamp(0.2, 1.0);
                 let c = Color::new(1.0, 0.92, 0.2, 0.85 * a);
-                self.clear.ring_plane(vec3(p.x, p.y, tt::PLANE), Vec3::X, Vec3::Y, g.radius, 0.012, c, 32);
+                self.clear.ring_plane(vec3(p.x, p.y, p.z), Vec3::X, Vec3::Y, g.radius, 0.012, c, 32);
             }
         }
 
-        if let Some((pp, n, forward)) = paddle {
-            // O avanço aparece: a raquete se projeta para a mesa quando você avança.
-            self.paddle_z += ((forward * 0.07).clamp(-0.08, 0.30) - self.paddle_z) * (dt * 18.0).min(1.0);
-            let o = vec3(pp.x, pp.y, tt::PLANE - self.paddle_z);
+        if let Some((pp, n, reach)) = paddle {
+            // A raquete fica na profundidade do seu braço: a mesma que a física usa.
+            let o = vec3(pp.x, pp.y, tt::paddle_plane(reach));
+            // Sombra logo abaixo (na mesa ou no chão): é ela que mostra a profundidade.
+            let over = o.x.abs() <= tt::HALF_W && o.z <= tt::HALF_L;
+            let ground = if over { tt::TOP + 0.004 } else { 0.006 };
+            let k = (1.0 - (o.y - ground) / 1.6).clamp(0.3, 1.0);
+            let sc = Color::new(0.02, 0.06, 0.18, 0.45 * k);
+            self.clear.disc(vec3(o.x, ground, o.z), Vec3::X * g.radius, Vec3::Z * g.radius * 0.45, sc, sc, 20);
+            // Bola e raquete na mesma profundidade: um traço liga as duas sombras.
+            let b = g.live.ball.p;
+            if g.live.hitter == 1 && (b.z - o.z).abs() < 0.25 && b.distance(o) < 0.8 {
+                let lc = Color::new(1.0, 0.95, 0.4, 0.5 * (1.0 - (b.z - o.z).abs() / 0.25));
+                let gb = if b.x.abs() <= tt::HALF_W && b.z <= tt::HALF_L { tt::TOP + 0.005 } else { 0.007 };
+                let (a1, a2) = (vec3(o.x, ground + 0.001, o.z), vec3(b.x, gb, b.z));
+                let w = (a2 - a1).cross(Vec3::Y).normalize_or_zero() * 0.006;
+                self.clear.quad([a1 - w, a1 + w, a2 + w, a2 - w], Vec3::Y, lc);
+            }
             // Eixos da face inclinada: a raquete na tela mostra o ângulo que a câmera mediu.
             let fu = n.cross(Vec3::Y).normalize_or(Vec3::X);
             let fu = if fu.x < 0.0 { -fu } else { fu };

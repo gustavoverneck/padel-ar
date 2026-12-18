@@ -40,11 +40,13 @@ impl Default for Paddle3 {
 /// Velocidade de avanço a partir de distâncias medidas (filtro alfa-beta, com limite
 /// físico de ~10 m/s para descartar saltos de medida).
 #[derive(Default)]
+#[allow(dead_code)]
 pub struct DepthFilter {
     last: Option<(f64, f32)>,
     pub forward: f32,
 }
 
+#[allow(dead_code)]
 impl DepthFilter {
     pub fn update(&mut self, t: f64, dist: f32) -> f32 {
         match self.last.filter(|l| t > l.0 && t - l.0 < 0.25) {
@@ -94,6 +96,7 @@ impl PaddleEstimator {
     const HAND_TILT: f32 = 0.30;
 
     /// Velocidade de avanço atual, m/s.
+    #[allow(dead_code)]
     pub fn forward(&self) -> f32 {
         if self.have { self.fused(0.0) } else { self.arm_v }
     }

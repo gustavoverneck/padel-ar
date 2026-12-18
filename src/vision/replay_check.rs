@@ -22,6 +22,8 @@ fn analisa_gravacao() {
     let mut last_hand: Option<hand::HandObs> = None;
     let mut body: Option<Body> = None;
     let mut rows = vec![];
+    let mut reach = super::reach::Reach::default();
+    let mut reach_rows = String::new();
     for (i, (t, jpg)) in frames.iter().enumerate() {
         let Some(mut v) = camera::shrink_many(nokhwa::utils::FrameFormat::MJPEG, jpg, 0, 0, *t, &[240, 480]) else { continue };
         let hi = v.pop().unwrap();
@@ -63,6 +65,16 @@ fn analisa_gravacao() {
         if let Some(o) = found {
             hint = Some(racket::HandHint { palm: o.palm(), t: o.t });
         }
+        if let Some(b) = body.filter(|b| b.t > reach.t) {
+            let cue = found.map(|o| super::reach::HandCue { wrist: o.pts[0].truncate(), size: o.size() });
+            if let Some(m) = reach.update(&b, right, cue, 0.07) {
+                // Como era: só o tamanho da mão, no eixo da câmera.
+                let old = found.map_or(f32::NAN, |o| {
+                    super::paddle::distance(0.5, b.scale()) - super::paddle::distance(hand::HAND_SIZE, o.size())
+                });
+                reach_rows += &format!("{:.4} {:.4} {:.4} {:.4} {:.3} {:.3}\n", b.t, m.reach, reach.reach, old, m.yaw, m.trust);
+            }
+        }
         let r = tracker.update(&f, body.as_ref(), &cal, hint);
         rows.push((*t, found.map(|o| (o.palm(), o.score)), r.map(|r| (r.p, r.by_color)), body.map(|b| b.scale())));
     }
@@ -100,4 +112,5 @@ fn analisa_gravacao() {
         out += &format!("{:.4} {} {} {} {} {}\n", r.0, p.0, p.1, q.0, q.1, r.2.is_some_and(|x| x.1) as u8);
     }
     std::fs::write("/tmp/rec/track.txt", out).unwrap();
+    std::fs::write("/tmp/rec/reach.txt", reach_rows).unwrap();
 }

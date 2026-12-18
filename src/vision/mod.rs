@@ -12,6 +12,7 @@ pub mod hand;
 pub mod pose;
 pub mod paddle;
 pub mod racket;
+pub mod reach;
 pub mod record;
 pub mod swing;
 #[cfg(test)]
