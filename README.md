@@ -1,6 +1,7 @@
 # Padel AR
 
-Jogo de padel controlado pelo corpo, em duplas ou 1 contra 1. A webcam vê você e sua raquete de
+Pingue-pongue e padel controlados pelo corpo. No pingue-pongue a raquete na tela é
+a sua: a bola só volta se você realmente encostar nela. A webcam vê você e sua raquete de
 pingue-pongue, e o jogo vai para o projetor ou a TV. Tudo em Rust, rodando só no
 seu PC: nenhuma imagem é enviada, e só há gravação se você apertar `F9`.
 
@@ -13,7 +14,57 @@ seu PC: nenhuma imagem é enviada, e só há gravação se você apertar `F9`.
   camisa ou parede da mesma cor. Se os dois lados forem pretos, cole um papel colorido.
 - Espaço livre em volta, e raquete bem firme na mão.
 
-## Como jogar
+## Pingue-pongue (padrão)
+
+A câmera do jogo fica parada atrás de você, e você quase não precisa sair do lugar.
+A raquete semitransparente na tela segue a sua, **inclinada como a sua**.
+
+**A bola só volta se passar por dentro da raquete.** Posicione-a onde a bola vai
+passar. O círculo amarelo mostra esse ponto: no Fácil desde cedo, no Normal só no fim,
+no Difícil não aparece. Tamanho da raquete: 15 cm no Fácil, 12 cm no Normal e 9,5 cm
+no Difícil.
+
+**Para onde a bola vai é física**: reflexão na face inclinada, mais a velocidade da
+raquete, com o atrito da borracha gerando efeito (topspin faz a bola cair, backspin faz
+flutuar). O que a webcam mede da sua raquete:
+
+| Medida | Como |
+|---|---|
+| Inclinação da face | a borracha redonda vira elipse quando inclinada |
+| Avanço em direção à mesa | a raquete cresce na imagem ao se aproximar da câmera |
+| Velocidade para os lados e para cima/baixo | trajetória da raquete na imagem |
+| Velocidade no instante do contato | velocidade e aceleração das últimas medidas |
+
+O que funciona, como na vida real:
+
+- **Bloqueio:** raquete parada, face um pouco aberta (10° a 40°). Volta sempre.
+- **Ataque:** escove a bola para cima com a face quase reta. Dá topspin.
+- **Face muito aberta com golpe forte:** a bola sai por cima da mesa.
+
+**Limites de uma câmera só:**
+- Ela não distingue face aberta de fechada no mesmo ângulo. O jogo decide pelo
+  movimento: escovar para cima fecha a face (topspin), cortar para baixo abre
+  (backspin), bater para baixo com a bola alta fecha (smash). Nos outros casos, abre.
+- Inclinações pequenas, abaixo de ~10°, ficam no ruído e contam como face reta.
+- Use o lado colorido da raquete virado para a câmera.
+
+**Ajuda da dificuldade:** uma bola que sairia da mesa por pouco é puxada para dentro.
+No Fácil até 90 cm fora, no Normal 45 cm e no Difícil 15 cm. Bola na rede às vezes é
+salva no Fácil (80%) e no Normal (50%).
+
+**Saque:** passe a raquete pela bola que fica quicando na sua frente.
+
+**Atraso:** o jogo compara cada posição da raquete com a bola daquele mesmo instante,
+então um golpe que a câmera entrega atrasado ainda vale. A compensação se calibra
+sozinha pelas bolas que você tenta pegar (`[` e `]` ajustam à mão).
+
+**Mouse:** a posição move a raquete e a roda inclina a face.
+
+Games de 11 pontos, com 2 de vantagem; dois saques para cada um.
+
+## Padel
+
+
 
 1. `Jogar com a webcam` e fique no centro.
 2. Encoste a raquete no círculo: o jogo aprende a cor.

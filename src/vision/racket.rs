@@ -77,6 +77,31 @@ impl ColorModel {
     }
 }
 
+/// Forma da mancha da raquete: covariância (xx, yy, xy) em alturas de imagem².
+/// Uma face redonda inclinada aparece como elipse; o achatamento dá o ângulo.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Shape {
+    pub cov: [f32; 3],
+}
+
+impl Shape {
+    /// (diâmetro maior, diâmetro menor, direção do eixo maior).
+    pub fn axes(&self) -> (f32, f32, Vec2) {
+        let [a, d, b] = self.cov;
+        let (tr, det) = (a + d, a * d - b * b);
+        let disc = (tr * tr * 0.25 - det).max(0.0).sqrt();
+        let (l1, l2) = (tr * 0.5 + disc, (tr * 0.5 - disc).max(0.0));
+        let axis = if b.abs() > 1e-12 { vec2(b, l1 - a) } else if a >= d { Vec2::X } else { Vec2::Y };
+        // Disco cheio de raio R tem variância R²/4 em qualquer eixo.
+        (4.0 * l1.sqrt(), 4.0 * l2.sqrt(), axis.normalize_or(Vec2::X))
+    }
+    /// Largura da mancha ao longo de `u` (unitário).
+    pub fn width(&self, u: Vec2) -> f32 {
+        let [a, d, b] = self.cov;
+        4.0 * (a * u.x * u.x + d * u.y * u.y + 2.0 * b * u.x * u.y).max(0.0).sqrt()
+    }
+}
+
 const CELL: usize = 8;
 /// Nenhum braço passa disto, em troncos por segundo (~20 m/s).
 pub const MAX_SPEED: f32 = 40.0;
@@ -87,6 +112,7 @@ pub struct RacketTracker {
     cells: Vec<u16>,
     mask: Vec<bool>,
     prev: Vec<u8>,
+    shape: Option<Shape>,
 }
 
 impl RacketTracker {
@@ -97,6 +123,7 @@ impl RacketTracker {
             Some(forearm_tip(b, cal.right_handed)? + b.j[w].v * age * 0.8)
         });
         let scale = body.map_or(cal.scale, |b| b.scale());
+        self.shape = None;
         let found = cal.color.and_then(|m| {
             let sharp = self.blob(f, &m, wrist, scale, false);
             // Um salto impossível é outro objeto da mesma cor: o borrão tem prioridade.
@@ -134,7 +161,8 @@ impl RacketTracker {
             }
             _ => Vec2::ZERO,
         };
-        self.last = Some(RacketObs { p, v, t: f.t, by_color });
+        let shape = if by_color { self.shape } else { None };
+        self.last = Some(RacketObs { p, v, t: f.t, by_color, shape });
         self.last
     }
 
@@ -217,13 +245,19 @@ impl RacketTracker {
         let r = (scale * 0.35 * wide).clamp(0.04, 0.22) * h;
         let mut c = best.1 * h;
         let mut count = 0u32;
+        let mut mom = [0f64; 3];
         for _ in 0..3 {
             let (mut sx, mut sy) = (0u64, 0u64);
             count = 0;
+            mom = [0.0; 3];
             for y in (c.y - r).max(0.0) as usize..((c.y + r) as usize + 1).min(f.h) {
                 for x in (c.x - r).max(0.0) as usize..((c.x + r) as usize + 1).min(f.w) {
                     if self.mask[y * f.w + x] {
                         sx += x as u64;
+                        let (dx, dy) = (x as f64 - c.x as f64, y as f64 - c.y as f64);
+                        mom[0] += dx * dx;
+                        mom[1] += dy * dy;
+                        mom[2] += dx * dy;
                         sy += y as u64;
                         count += 1;
                     }
@@ -232,7 +266,12 @@ impl RacketTracker {
             if count == 0 {
                 return None;
             }
-            c = vec2(sx as f32, sy as f32) / count as f32;
+            let nc = vec2(sx as f32, sy as f32) / count as f32;
+            let (ex, ey, n) = ((nc.x - c.x) as f64, (nc.y - c.y) as f64, count as f64);
+            mom[0] -= n * ex * ex;
+            mom[1] -= n * ey * ey;
+            mom[2] -= n * ex * ey;
+            c = nc;
         }
         // "Chegou" longe de onde estava, mas já existia ali no quadro anterior?
         // Então é um objeto parado da mesma cor, não a raquete.
@@ -249,7 +288,12 @@ impl RacketTracker {
                 return None;
             }
         }
-        (count >= if blur { 24 } else { 14 }).then_some(c / h)
+        let ok = count >= if blur { 24 } else { 14 };
+        if ok {
+            let k = 1.0 / (count as f64 * (h as f64) * (h as f64));
+            self.shape = Some(Shape { cov: [(mom[0] * k) as f32, (mom[1] * k) as f32, (mom[2] * k) as f32] });
+        }
+        ok.then_some(c / h)
     }
 }
 

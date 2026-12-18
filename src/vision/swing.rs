@@ -113,7 +113,7 @@ mod tests {
         let mut v: Vec<SwingEvent> = vec![];
         for i in 0..(secs * fps) as usize {
             let t = i as f32 / fps;
-            let r = RacketObs { p: sh + path(t) * s, v: Vec2::ZERO, t: t as f64, by_color: true };
+            let r = RacketObs { p: sh + path(t) * s, v: Vec2::ZERO, t: t as f64, by_color: true, shape: None };
             if let Some(e) = d.update(&r, Some(sh), s, true) {
                 if v.last().is_none_or(|l| l.id != e.id) {
                     v.push(e);

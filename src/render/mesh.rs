@@ -170,6 +170,19 @@ impl Builder {
         }
     }
 
+    /// Anel no plano dos eixos unitários `u` e `v`.
+    pub fn ring_plane(&mut self, p: Vec3, u: Vec3, v: Vec3, r: f32, w: f32, c: Color, seg: usize) {
+        let n = u.cross(v);
+        let mut vs = Vec::with_capacity(2 * (seg + 1));
+        for rr in [r, r + w] {
+            for j in 0..=seg {
+                let (s, k) = (std::f32::consts::TAU * j as f32 / seg as f32).sin_cos();
+                vs.push(self.v(p + (u * k + v * s) * rr, n, c));
+            }
+        }
+        self.grid(vs, 1, seg);
+    }
+
     /// Anel no chão.
     pub fn ring(&mut self, p: Vec3, r: f32, w: f32, c: Color, seg: usize) {
         let mut vs = Vec::with_capacity(2 * (seg + 1));

@@ -9,6 +9,7 @@
 pub mod camera;
 pub mod filter;
 pub mod pose;
+pub mod paddle;
 pub mod racket;
 pub mod record;
 pub mod swing;
@@ -92,6 +93,7 @@ pub struct RacketObs {
     pub v: Vec2,
     pub t: f64,
     pub by_color: bool,
+    pub shape: Option<racket::Shape>,
 }
 
 #[derive(Default, Clone, Debug)]
@@ -112,6 +114,8 @@ pub struct Track {
     pub swing_live: Option<SwingEvent>,
     /// Posições recentes da raquete, para casar com a pose, que é mais antiga.
     pub trail: VecDeque<(f64, Vec2)>,
+    /// As mesmas medidas, completas (com a forma), para a raquete em 3D.
+    pub paddle: VecDeque<RacketObs>,
     pub frame: Option<Arc<Frame>>,
     pub stats: Stats,
     pub error: Option<String>,

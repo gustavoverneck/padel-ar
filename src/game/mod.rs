@@ -3,6 +3,7 @@
 
 pub mod court;
 pub mod score;
+pub mod table;
 
 use court::*;
 use macroquad::math::{vec2, vec3, Vec2, Vec3};

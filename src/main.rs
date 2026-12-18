@@ -9,6 +9,7 @@ mod vision;
 
 use audio::Audio;
 use calib::{draw_skeleton, raised, Calibration, Preview};
+use game::table::{self as tt, Bot, Sample, TableGame};
 use game::{Game, Level, MoveMode, Phase, PlayerInput, Swing};
 use macroquad::prelude::*;
 use render::ui::{rounded, u, Ui, BLUE, GREEN, INK, ORANGE, SOFT};
@@ -65,6 +66,26 @@ fn conf() -> macroquad::conf::Conf {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Sport {
+    Table,
+    Padel,
+}
+
+#[derive(Clone, Copy)]
+enum Act {
+    Cam,
+    Mouse,
+    Sport,
+    Singles,
+    Level,
+    Mode,
+    Games,
+    Hand,
+    Camera,
+    Quit,
+}
+
 #[derive(PartialEq)]
 enum Screen {
     Menu,
@@ -83,6 +104,7 @@ struct Settings {
     /// Ajusta `lag_ms` sozinho pelos golpes; desliga quando o jogador mexe.
     auto_lag: bool,
     singles: bool,
+    sport: Sport,
 }
 
 /// Reduz a resolução interna se o PC não mantiver a fluidez, e devolve quando sobra.
@@ -157,6 +179,44 @@ fn camera_input(v: &Vision, lag_ms: f32, last_id: &mut u32) -> (PlayerInput, boo
     (i, up)
 }
 
+/// Raquete do jogador no plano da mesa (metros). `rk`: raquete em troncos a partir
+/// dos ombros, y para cima. O corpo também desloca, mas pouco: no pingue-pongue
+/// quase tudo é braço.
+fn table_point(body_x: f32, rk: Vec2) -> Vec2 {
+    vec2(body_x * 0.9 + rk.x * 0.42, 1.12 + rk.y * 0.40)
+}
+
+/// Raquete na tela: posição no plano, inclinação, eixo e velocidade (para a face).
+type Shown = (Vec2, f32, Vec2, Vec2, bool);
+
+/// Amostras novas da raquete (com o instante de captura) e a raquete prevista para agora.
+fn table_input(v: &Vision, last: &mut f64, est: &mut vision::paddle::PaddleEstimator) -> (Vec<Sample>, Option<Shown>, bool) {
+    let t = v.shared.track.lock().unwrap();
+    let cal = *v.shared.calib.lock().unwrap();
+    let Some(b) = t.body else { return (vec![], None, false) };
+    let now = vision::now();
+    let (sh, s) = (b.shoulders(), b.scale());
+    let body_x = (sh.x - cal.center_x) / cal.scale * 0.5;
+    let map = |p: Vec2| {
+        let r = (p - sh) / s;
+        table_point(body_x, vec2(r.x, -r.y))
+    };
+    let mut samples = vec![];
+    for o in t.paddle.iter().filter(|o| o.t > *last) {
+        let pose = est.update(o, s);
+        samples.push(Sample { t: o.t, p: map(o.p), tilt: pose.tilt, axis: vec2(pose.axis.x, pose.axis.y), forward: pose.forward, signed: false });
+    }
+    if let Some(l) = t.paddle.back() {
+        *last = last.max(l.t);
+    }
+    let vel = t.racket.map_or(Vec2::ZERO, |r| vec2(r.v.x, -r.v.y) / s * 0.42);
+    let shown = vision::arms_at(&t, cal.right_handed, now)
+        .racket
+        .map(|r| (table_point(body_x, r), est.tilt(), est.axis(), vel, false));
+    let up = t.racket.is_some_and(|r| now - r.t < 0.4 && raised(&b, r.p));
+    (samples, shown, up)
+}
+
 /// Mouse: posição = raquete, clique = golpe na direção do movimento.
 fn mouse_input(prev: &mut Vec2) -> PlayerInput {
     let m = Vec2::from(mouse_position());
@@ -169,6 +229,32 @@ fn mouse_input(prev: &mut Vec2) -> PlayerInput {
         racket: Some(vec2(q.x * 1.6 + 0.3, q.y * 1.6)),
         swing: hit.then(|| Swing { age: 0.0, dir: (d * 6.0 + vec2(q.x * 0.4, 0.25)).normalize_or_zero(), power: (0.35 + d.length() * 2.5).min(1.0) }),
         ..Default::default()
+    }
+}
+
+fn hud_table(ui: &Ui, g: &TableGame) {
+    let (h, k) = (screen_height(), u());
+    ui.panel(24.0 * k, 22.0 * k, 260.0 * k, 104.0 * k);
+    let serving = matches!(g.phase, tt::Phase::Serve { .. } | tt::Phase::Rally).then(|| g.server());
+    for (t, name) in ["Você", "Léo"].iter().enumerate() {
+        let y = (60.0 + 44.0 * t as f32) * k;
+        if serving == Some(t) {
+            draw_circle(48.0 * k, y - 9.0 * k, 7.0 * k, Color::new(1.0, 0.95, 0.9, 1.0));
+            draw_circle_lines(48.0 * k, y - 9.0 * k, 7.0 * k, 1.5 * k, SOFT);
+        }
+        ui.text(name, 66.0 * k, y, 25.0, 0.0, INK);
+        ui.text(&g.games[t].to_string(), 190.0 * k, y, 27.0, 0.5, SOFT);
+        ui.text(&g.points[t].to_string(), 244.0 * k, y, 30.0, 0.5, if t == 0 { BLUE } else { ORANGE });
+    }
+    draw_line(40.0 * k, 74.0 * k, 268.0 * k, 74.0 * k, 1.5 * k, Color::new(0.8, 0.87, 0.93, 1.0));
+    if !g.message.is_empty() {
+        let c = match g.phase { tt::Phase::Over { team: 0, .. } => GREEN, tt::Phase::Over { .. } => ORANGE, _ => BLUE };
+        ui.banner(&g.message, h * 0.22, 50.0, c);
+    }
+    if let Some(c) = g.contact.filter(|c| c.age < 0.6) {
+        let (s, col) = if c.off < 0.4 { ("No centro!", GREEN) } else if c.off < 0.72 { ("Boa", BLUE) } else { ("Na borda", ORANGE) };
+        let spin = if c.spin > 60.0 { " · topspin" } else if c.spin < -60.0 { " · backspin" } else { "" };
+        ui.banner(&format!("{s}  {:.0} km/h{spin}", c.speed * 3.6), h * 0.40 - c.age * 40.0 * k, 30.0, col);
     }
 }
 
@@ -219,13 +305,20 @@ async fn main() {
     let ui = Ui::new();
     let mut audio = Audio::new().await;
     let mut scene = Scene::new();
-    let mut set = Settings { level: Level::Easy, mode: MoveMode::Auto, games: 2, right: true, camera: a.camera, lag_ms: 70.0, auto_lag: true, singles: false };
+    let mut set = Settings { level: Level::Normal, mode: MoveMode::Auto, games: 2, right: true, camera: a.camera, lag_ms: 70.0, auto_lag: true, singles: false, sport: Sport::Table };
     let mut quality = Quality { level: a.quality.unwrap_or(0), avg: 0.008, timer: 0.0, target: None, fixed: a.quality.is_some() };
     let seed = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
     let demo = |l, one| Game::new(l, MoveMode::Auto, 9, true, true, one, seed());
 
     let mut screen = Screen::Menu;
     let mut g = demo(Level::Normal, false);
+    let table_demo = || TableGame::new(Level::Normal, 9, true, seed());
+    let mut tg = table_demo();
+    let mut bot = Bot::new(0.03, 0.0);
+    let mut sample_t = 0.0f64;
+    let mut mouse_paddle: Option<Vec2> = None;
+    let mut mouse_tilt = 0.3f32;
+    let mut paddle_est = vision::paddle::PaddleEstimator::default();
     let mut vis: Option<Vision> = None;
     let mut cal = Calibration::new();
     let mut cam = Preview::default();
@@ -282,25 +375,56 @@ async fn main() {
 
         match screen {
             Screen::Menu => {
-                g.update(dt, &PlayerInput::default());
-                g.sfx.clear();
-                if matches!(g.phase, Phase::Finished { .. }) {
-                    g = demo(Level::Normal, set.singles);
-                }
                 let tgt = quality.target();
-                render_world(&mut scene, &g, None, dt, &quality, tgt);
+                if set.sport == Sport::Padel {
+                    g.update(dt, &PlayerInput::default());
+                    g.sfx.clear();
+                    if matches!(g.phase, Phase::Finished { .. }) {
+                        g = demo(Level::Normal, set.singles);
+                    }
+                    render_world(&quality, tgt, |d, t| scene.draw(&g, None, dt, d, t));
+                } else {
+                    let now = vision::now();
+                    let smp = bot.step(&tg, now, dt);
+                    tg.update(dt, now, &smp);
+                    tg.sfx.clear();
+                    if matches!(tg.phase, tt::Phase::Finished { .. }) {
+                        tg = table_demo();
+                    }
+                    let face = Some((bot.p, tt::face_normal(0.35, Vec2::Y, Vec2::ZERO, 1.0, bot.p.x, false)));
+                    render_world(&quality, tgt, |d, t| scene.draw_table(&tg, face, dt, d, t));
+                }
 
-                const N: usize = 9;
+                let padel = set.sport == Sport::Padel;
+                let mut items: Vec<(&str, String, Act)> = vec![
+                    ("Jogar com a webcam", String::new(), Act::Cam),
+                    ("Jogar com o mouse", String::new(), Act::Mouse),
+                    ("Esporte", if padel { "Padel" } else { "Pingue-pongue" }.into(), Act::Sport),
+                ];
+                if padel {
+                    items.push(("Partida", if set.singles { "1 contra 1" } else { "Duplas" }.into(), Act::Singles));
+                }
+                items.push(("Dificuldade", match set.level { Level::Easy => "Fácil", Level::Normal => "Normal", Level::Hard => "Difícil" }.into(), Act::Level));
+                if padel {
+                    items.push(("Movimento", match set.mode { MoveMode::Auto => "Automático", MoveMode::Mixed => "Misto", MoveMode::Free => "Livre" }.into(), Act::Mode));
+                }
+                items.push((if padel { "Games para vencer" } else { "Games de 11 pontos" }, set.games.to_string(), Act::Games));
+                items.push(("Mão da raquete", if set.right { "Direita" } else { "Esquerda" }.into(), Act::Hand));
+                items.push(("Câmera", set.camera.to_string(), Act::Camera));
+                items.push(("Sair", String::new(), Act::Quit));
+                let n_items = items.len();
+                sel = sel.min(n_items - 1);
+                let n_rows = n_items;
                 let old = sel;
                 if is_key_pressed(KeyCode::Down) || is_key_pressed(KeyCode::S) {
-                    sel = (sel + 1) % N;
+                    sel = (sel + 1) % n_rows;
                 }
                 if is_key_pressed(KeyCode::Up) || is_key_pressed(KeyCode::W) {
-                    sel = (sel + N - 1) % N;
+                    sel = (sel + n_rows - 1) % n_rows;
                 }
                 let k = u();
                 let (pw, rh) = (470.0 * k, 50.0 * k);
-                let ph = rh * N as f32 + 150.0 * k;
+                let ph = rh * n_rows as f32 + 150.0 * k;
                 let (x, y) = (50.0 * k, (screen_height() - ph) * 0.5);
                 ui.panel(x, y, pw, ph);
                 ui.text("Padel AR", x + pw * 0.5, y + 72.0 * k, 56.0, 0.5, BLUE);
@@ -308,18 +432,7 @@ async fn main() {
                 let m = Vec2::from(mouse_position());
                 let moved = mouse_delta_position() != Vec2::ZERO;
                 let mut act = enter || is_key_pressed(KeyCode::Right);
-                let items = [
-                    ("Jogar com a webcam", String::new()),
-                    ("Jogar com o mouse", String::new()),
-                    ("Partida", if set.singles { "1 contra 1" } else { "Duplas" }.into()),
-                    ("Dificuldade", match set.level { Level::Easy => "Fácil", Level::Normal => "Normal", Level::Hard => "Difícil" }.into()),
-                    ("Movimento", match set.mode { MoveMode::Auto => "Automático", MoveMode::Mixed => "Misto", MoveMode::Free => "Livre" }.into()),
-                    ("Games para vencer", set.games.to_string()),
-                    ("Mão da raquete", if set.right { "Direita" } else { "Esquerda" }.into()),
-                    ("Câmera", set.camera.to_string()),
-                    ("Sair", String::new()),
-                ];
-                for (i, (name, val)) in items.iter().enumerate() {
+                for (i, (name, val, _)) in items.iter().enumerate() {
                     let ry = y + 122.0 * k + rh * i as f32;
                     let over = Rect::new(x, ry, pw, rh).contains(m);
                     if over && moved {
@@ -343,19 +456,25 @@ async fn main() {
                 let (mut go_cam, mut go_mouse) = (false, false);
                 if act {
                     audio.one(&audio.ok, 0.5);
-                    match sel {
-                        0 => go_cam = true,
-                        1 => go_mouse = true,
-                        2 => {
+                    match items[sel].2 {
+                        Act::Cam => go_cam = true,
+                        Act::Mouse => go_mouse = true,
+                        Act::Sport => {
+                            set.sport = if padel { Sport::Table } else { Sport::Padel };
+                            set.games = set.games.min(3);
+                            tg = table_demo();
+                            g = demo(Level::Normal, set.singles);
+                        }
+                        Act::Singles => {
                             set.singles = !set.singles;
                             g = demo(Level::Normal, set.singles);
                         }
-                        3 => set.level = match set.level { Level::Easy => Level::Normal, Level::Normal => Level::Hard, Level::Hard => Level::Easy },
-                        4 => set.mode = match set.mode { MoveMode::Auto => MoveMode::Mixed, MoveMode::Mixed => MoveMode::Free, MoveMode::Free => MoveMode::Auto },
-                        5 => set.games = match set.games { 1 => 2, 2 => 3, 3 => 6, _ => 1 },
-                        6 => set.right = !set.right,
-                        7 => set.camera = (set.camera + 1) % 4,
-                        _ => break,
+                        Act::Level => set.level = match set.level { Level::Easy => Level::Normal, Level::Normal => Level::Hard, Level::Hard => Level::Easy },
+                        Act::Mode => set.mode = match set.mode { MoveMode::Auto => MoveMode::Mixed, MoveMode::Mixed => MoveMode::Free, MoveMode::Free => MoveMode::Auto },
+                        Act::Games => set.games = match (set.games, padel) { (1, _) => 2, (2, _) => 3, (3, true) => 6, _ => 1 },
+                        Act::Hand => set.right = !set.right,
+                        Act::Camera => set.camera = (set.camera + 1) % 4,
+                        Act::Quit => break,
                     }
                 }
                 match auto.take().as_deref() {
@@ -374,11 +493,13 @@ async fn main() {
                     screen = Screen::Calib;
                 } else if go_mouse {
                     g = Game::new(set.level, set.mode, set.games, set.right, false, set.singles, seed());
+                    tg = TableGame::new(set.level, set.games, false, seed());
+                    mouse_paddle = None;
                     paused = false;
                     screen = Screen::Play;
                 }
                 if esc && screen == Screen::Menu {
-                    sel = N - 1;
+                    sel = n_rows - 1;
                 }
             }
             Screen::Calib => {
@@ -395,6 +516,10 @@ async fn main() {
                         scene.racket_color = Color::new(0.88 * (q[0] / mx).max(0.15), 0.88 * (q[1] / mx).max(0.15), 0.88 * (q[2] / mx).max(0.15), 1.0);
                     }
                     g = Game::new(set.level, set.mode, set.games, set.right, false, set.singles, seed());
+                    tg = TableGame::new(set.level, set.games, false, seed());
+                    tg.lag = set.lag_ms as f64 / 1000.0;
+                    sample_t = vision::now();
+                    paddle_est = vision::paddle::PaddleEstimator::default();
                     v.shared.track.lock().unwrap().swings.clear();
                     audio.one(&audio.ok, 0.6);
                     paused = false;
@@ -422,23 +547,64 @@ async fn main() {
                 if esc {
                     paused = !paused;
                 }
-                let (input, up) = match &vis {
-                    Some(v) => camera_input(v, set.lag_ms, &mut swing_id),
-                    None => (mouse_input(&mut mouse_prev), false),
-                };
-                if !paused {
-                    g.update(dt, &input);
-                }
-                // Golpes sempre atrasados = projetor ou câmera mais lentos que o previsto.
-                if let (Some(early), true, true) = (g.timing.take(), set.auto_lag, vis.is_some()) {
-                    set.lag_ms = (set.lag_ms - early.clamp(-0.15, 0.15) * 1000.0 * 0.15).clamp(20.0, 200.0);
-                }
-                for e in std::mem::take(&mut g.sfx) {
-                    audio.play(e);
-                }
                 let tgt = quality.target();
-                render_world(&mut scene, &g, Some(&input), dt, &quality, tgt);
-                hud(&ui, &g);
+                let up = if set.sport == Sport::Padel {
+                    let (input, up) = match &vis {
+                        Some(v) => camera_input(v, set.lag_ms, &mut swing_id),
+                        None => (mouse_input(&mut mouse_prev), false),
+                    };
+                    if !paused {
+                        g.update(dt, &input);
+                    }
+                    // Golpes sempre atrasados = projetor ou câmera mais lentos que o previsto.
+                    if let (Some(early), true, true) = (g.timing.take(), set.auto_lag, vis.is_some()) {
+                        set.lag_ms = (set.lag_ms - early.clamp(-0.15, 0.15) * 1000.0 * 0.15).clamp(20.0, 200.0);
+                    }
+                    for e in std::mem::take(&mut g.sfx) {
+                        audio.play(e);
+                    }
+                    render_world(&quality, tgt, |d, t| scene.draw(&g, Some(&input), dt, d, t));
+                    hud(&ui, &g);
+                    up
+                } else {
+                    let now = vision::now();
+                    let (samples, shown, up) = match &vis {
+                        Some(v) => table_input(v, &mut sample_t, &mut paddle_est),
+                        None => {
+                            let m = Vec2::from(mouse_position());
+                            let p = vec2((m.x / screen_width() * 2.0 - 1.0) * 1.0, 1.55 - m.y / screen_height() * 1.1);
+                            // Roda do mouse inclina a face (abre/fecha), para testar sem câmera.
+                            let tilt = &mut mouse_tilt;
+                            *tilt = (*tilt + mouse_wheel().1.signum() * 0.08).clamp(-0.9, 0.9);
+                            let vel = mouse_paddle.map_or(Vec2::ZERO, |q| (p - q) / dt.max(1e-3));
+                            mouse_paddle = Some(p);
+                            let axis = vec2(0.0, if *tilt >= 0.0 { 1.0 } else { -1.0 });
+                            let s = Sample { t: now, p, tilt: tilt.abs(), axis, forward: 0.0, signed: true };
+                            (vec![s], Some((p, tilt.abs(), axis, vel, true)), false)
+                        }
+                    };
+                    if vis.is_some() {
+                        // O jogo calibra o atraso; [ ] continua valendo como ajuste manual.
+                        if set.auto_lag {
+                            set.lag_ms = (tg.lag * 1000.0) as f32;
+                        }
+                        tg.lag = set.lag_ms as f64 / 1000.0;
+                        tg.auto_lag = set.auto_lag;
+                    } else {
+                        tg.lag = 0.010;
+                    }
+                    if !paused {
+                        tg.update(dt, now, &samples);
+                    }
+                    for e in std::mem::take(&mut tg.sfx) {
+                        audio.play(e);
+                    }
+                    let _ = mouse_paddle;
+                    let face = shown.map(|(p, tilt, axis, vel, signed)| (p, tt::face_normal(tilt, axis, vel, tg.live.ball.p.y, p.x, signed)));
+                    render_world(&quality, tgt, |d, t| scene.draw_table(&tg, face, dt, d, t));
+                    hud_table(&ui, &tg);
+                    up
+                };
                 let k = u();
                 if let (Some(v), true) = (&vis, show_cam) {
                     let h = 150.0 * k;
@@ -460,7 +626,10 @@ async fn main() {
                         ui.banner(if err { "A câmera parou: Esc e volte ao menu" } else { "Volte para a frente da câmera" }, screen_height() * 0.5, 36.0, ORANGE);
                     }
                 }
-                let over = if let Phase::Finished { team } = g.phase { Some(team) } else { None };
+                let (over, games) = match set.sport {
+                    Sport::Padel => (if let Phase::Finished { team } = g.phase { Some(team) } else { None }, g.score.games),
+                    Sport::Table => (if let tt::Phase::Finished { team } = tg.phase { Some(team) } else { None }, tg.games),
+                };
                 if paused || over.is_some() {
                     draw_rectangle(0.0, 0.0, screen_width(), screen_height(), Color::new(0.1, 0.3, 0.5, 0.35));
                     let (w, h) = (620.0 * k, 250.0 * k);
@@ -468,7 +637,7 @@ async fn main() {
                     ui.panel(x, y, w, h);
                     let (title, c) = match over { Some(0) => ("Vitória!", GREEN), Some(_) => ("Fim de jogo", ORANGE), None => ("Pausa", BLUE) };
                     ui.text(title, x + w * 0.5, y + 84.0 * k, 60.0, 0.5, c);
-                    ui.text(&format!("{} x {}", g.score.games[0], g.score.games[1]), x + w * 0.5, y + 136.0 * k, 40.0, 0.5, INK);
+                    ui.text(&format!("{} x {}", games[0], games[1]), x + w * 0.5, y + 136.0 * k, 40.0, 0.5, INK);
                     let s = match (over, &vis) {
                         (Some(_), Some(_)) => "Levante a raquete ou Enter: jogar de novo",
                         (Some(_), None) => "Enter: jogar de novo",
@@ -481,6 +650,7 @@ async fn main() {
                         raise_hold = 0.0;
                         if over.is_some() {
                             g = Game::new(set.level, set.mode, set.games, set.right, false, set.singles, seed());
+                            tg = TableGame::new(set.level, set.games, false, seed());
                         }
                         paused = false;
                     }
@@ -509,14 +679,14 @@ async fn main() {
     }
 }
 
-fn render_world(s: &mut Scene, g: &Game, live: Option<&PlayerInput>, dt: f32, q: &Quality, tgt: Option<RenderTarget>) {
+fn render_world(q: &Quality, tgt: Option<RenderTarget>, mut draw: impl FnMut(bool, Option<RenderTarget>)) {
     let Some(t) = tgt else {
         clear_background(render::SKY);
-        return s.draw(g, live, dt, true, None);
+        return draw(true, None);
     };
     set_camera(&Camera2D { render_target: Some(t.clone()), ..Default::default() });
     clear_background(render::SKY);
-    s.draw(g, live, dt, q.level < 2, Some(t.clone()));
+    draw(q.level < 2, Some(t.clone()));
     draw_texture_ex(&t.texture, 0.0, 0.0, WHITE, DrawTextureParams {
         dest_size: Some(vec2(screen_width(), screen_height())),
         flip_y: true,

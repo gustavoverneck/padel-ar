@@ -162,6 +162,10 @@ impl Pipeline {
         t.racket = r;
         if let Some(r) = fresh {
             t.trail.push_back((r.t, r.p));
+            t.paddle.push_back(r);
+            while t.paddle.len() > 30 {
+                t.paddle.pop_front();
+            }
             while t.trail.front().is_some_and(|x| r.t - x.0 > 0.35) {
                 t.trail.pop_front();
             }

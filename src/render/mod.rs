@@ -1,6 +1,7 @@
 //! Cena 3D: quadra, plateia e bonecos articulados.
 
 pub mod mesh;
+pub mod table;
 pub mod ui;
 
 use crate::game::court::*;
@@ -8,7 +9,7 @@ use crate::game::{Game, Phase, Player, PlayerInput};
 use macroquad::prelude::*;
 use mesh::Builder;
 
-const fn rgb(r: u8, g: u8, b: u8) -> Color {
+pub(crate) const fn rgb(r: u8, g: u8, b: u8) -> Color {
     Color::new(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0)
 }
 pub const SKY: Color = rgb(92, 178, 246);
@@ -29,6 +30,9 @@ pub struct Scene {
     /// Profundidade suavizada: cotovelo, punho e raquete; cotovelo e punho livres.
     depth: [f32; 5],
     crowd: Vec<(Vec3, Color, Color, f32)>,
+    table_still: Option<Builder>,
+    /// Raquete de pingue-pongue em vez da de padel.
+    paddle_style: bool,
     pub cam: Vec3,
     pub shirt: Color,
     pub racket_color: Color,
@@ -43,6 +47,8 @@ impl Scene {
             stride: [0.0; 4],
             depth: [0.1; 5],
             crowd: vec![],
+            table_still: None,
+            paddle_style: false,
             cam: vec3(0.0, 5.6, 17.4),
             shirt: SHIRT[0],
             racket_color: rgb(225, 60, 60),
@@ -150,7 +156,7 @@ impl Scene {
             }
         }
         for i in (0..4).filter(|&i| g.playing(i)) {
-            self.character(g, i, if i == 0 { live } else { None }, dt, detail);
+            self.character(g.players[i], i, g.t, g.right_handed, if i == 0 { live } else { None }, dt, detail);
         }
 
         // Bola, sombra e rastro.
@@ -215,8 +221,9 @@ impl Scene {
         set_default_camera();
     }
 
-    fn character(&mut self, g: &Game, i: usize, live: Option<&PlayerInput>, dt: f32, detail: bool) {
-        let pl: Player = g.players[i];
+    #[allow(clippy::too_many_arguments)]
+    fn character(&mut self, pl: Player, i: usize, t: f32, right_handed: bool, live: Option<&PlayerInput>, dt: f32, detail: bool) {
+        let paddle = self.paddle_style;
         let seg = if detail { 12 } else { 8 };
         let f = if i < 2 { -Vec3::Z } else { Vec3::Z }; // para onde olha
         let r = f.cross(Vec3::Y); // direita do boneco
@@ -226,8 +233,8 @@ impl Scene {
 
         let speed = pl.v.length();
         self.stride[i] += speed * dt * 4.4;
-        let hop = if pl.cheer > 0.0 { (g.t * 9.0).sin().abs() * 0.22 } else { 0.0 };
-        let bob = (self.stride[i] * 2.0).sin().abs() * 0.035 * (speed / 3.0).min(1.0) + (g.t * 2.5 + i as f32).sin() * 0.008;
+        let hop = if pl.cheer > 0.0 { (t * 9.0).sin().abs() * 0.22 } else { 0.0 };
+        let bob = (self.stride[i] * 2.0).sin().abs() * 0.035 * (speed / 3.0).min(1.0) + (t * 2.5 + i as f32).sin() * 0.008;
         let base = pl.p + vec3(0.0, hop, 0.0);
         let lean = pl.v * 0.028;
         let up = Vec3::Y;
@@ -276,7 +283,7 @@ impl Scene {
         m.ball(head + f * 0.222 - up * 0.135, [r * 0.06, up * 0.016, f * 0.02], rgb(190, 70, 70), 8);
 
         // Braços. Coordenadas locais: (direita, cima, frente), a partir do peito.
-        let hand_s = if i == 0 && !g.right_handed { -1.0 } else { 1.0 };
+        let hand_s = if i == 0 && !right_handed { -1.0 } else { 1.0 };
         let world = |v: Vec3| chest + r * v.x + up * v.y + f * v.z;
         let smooth = (dt * 22.0).min(1.0);
         let dz = &mut self.depth;
@@ -298,7 +305,7 @@ impl Scene {
                 let h = bone(e, wrist * TORSO, ARM, 1);
                 let t = bone(h, rk * TORSO, 0.35, 2);
                 arm_bones(m, world(s1), world(e), world(h), shirt, skin, seg);
-                racket(m, world(h), (world(t) - world(h)).normalize_or_zero(), f, col);
+                racket(m, world(h), (world(t) - world(h)).normalize_or_zero(), f, col, paddle);
             }
             other => {
                 let (grip, tip) = match other.and_then(|o| o.0) {
@@ -309,12 +316,12 @@ impl Scene {
                         let d = (t - s1).normalize_or(Vec3::Z);
                         (t - d * 0.36, t)
                     }
-                    None => arm_pose(&pl, g.t),
+                    None => arm_pose(&pl, t),
                 };
                 let shoulder = world(s1);
                 let hand = shoulder + (world(grip) - shoulder).clamp_length_max(0.58);
                 arm(m, shoulder, hand, -up * 0.8 + r * hand_s * 0.5 - f * 0.3, shirt, skin, seg);
-                racket(m, hand, (world(tip) - hand).normalize_or_zero(), f, col);
+                racket(m, hand, (world(tip) - hand).normalize_or_zero(), f, col, paddle);
             }
         }
 
@@ -353,13 +360,23 @@ fn arm_bones(m: &mut Builder, s: Vec3, e: Vec3, h: Vec3, shirt: Color, skin: Col
 }
 
 /// Raquete de padel: cabo curto, cabeça grossa e furada.
-fn racket(m: &mut Builder, hand: Vec3, dir: Vec3, facing: Vec3, c: Color) {
+fn racket(m: &mut Builder, hand: Vec3, dir: Vec3, facing: Vec3, c: Color, paddle: bool) {
     if dir == Vec3::ZERO {
         return;
     }
     let side = dir.cross(facing);
     let side = if side.length() < 0.2 { dir.cross(Vec3::Y) } else { side }.normalize_or_zero();
     let n = side.cross(dir).normalize_or_zero();
+    if paddle {
+        // Pingue-pongue: cabo de madeira e cabeça redonda e fina.
+        m.tube(hand - dir * 0.05, hand + dir * 0.06, 0.018, 0.02, rgb(196, 150, 100), 8);
+        let c0 = hand + dir * 0.15;
+        m.ball(c0, [side * 0.078, n * 0.008, dir * 0.082], rgb(196, 150, 100), 16);
+        for s in [-1.0, 1.0] {
+            m.disc(c0 + n * s * 0.0085, side * 0.075, dir * 0.079, if s > 0.0 { c } else { rgb(30, 30, 36) }, if s > 0.0 { c } else { rgb(30, 30, 36) }, 18);
+        }
+        return;
+    }
     m.tube(hand - dir * 0.07, hand + dir * 0.14, 0.022, 0.022, rgb(50, 50, 60), 8);
     let c0 = hand + dir * 0.35;
     for s in [-1.0, 1.0] {
