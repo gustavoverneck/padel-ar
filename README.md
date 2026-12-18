@@ -1,3 +1,5 @@
 # Padel AR para Windows
 
-Baixe `padel-ar-windows.zip`, extraia e abra `padel-ar.exe`. O código está no branch `main`.
+Baixe `padel-ar.exe` e abra. Não precisa instalar nada nem extrair arquivos.
+
+O guia de uso está em `LEIA-ME.md`. O código está no branch `main`.
