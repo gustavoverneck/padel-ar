@@ -12,6 +12,8 @@ enum Step {
 }
 
 pub struct Calibration {
+    /// Jogar com a mão: aprende a pele no rosto em vez da cor da raquete.
+    hand: bool,
     step: Step,
     hold: f32,
     since: f64,
@@ -35,8 +37,9 @@ fn target(b: &Body, right: bool, aspect: f32) -> (Vec2, f32) {
 }
 
 impl Calibration {
-    pub fn new() -> Self {
+    pub fn new(hand: bool) -> Self {
         Calibration {
+            hand,
             step: Step::Body, hold: 0.0, since: vision::now(), opened: vision::now(), cleared: false, hint: String::new(),
             warn: None, swings: 0, flash: 0.0, seen: 0, best: None,
         }
@@ -87,6 +90,25 @@ impl Calibration {
                     cal.center_x = b.shoulders().x;
                     cal.scale = s;
                     cal.shirt = shirt_color(&f, &b);
+                    if self.hand {
+                        // Pele das bochechas, logo abaixo do nariz.
+                        let face = b.j[vision::NOSE].p + vec2(0.0, s * 0.12);
+                        match ColorModel::learn_skin(&f, face, (s * 0.10).max(0.015)) {
+                            Ok(m) => {
+                                let cov = m.coverage(&f);
+                                self.warn = (cov > 0.06).then(|| "Há coisas da cor da pele no fundo: a mão pode se confundir. Mude o fundo ou use manga comprida".into());
+                                cal.color = Some(m);
+                            }
+                            Err(e) => {
+                                cal.color = None;
+                                self.warn = Some(format!("{e}. Vou seguir só o seu pulso (menos preciso)"));
+                            }
+                        }
+                        *v.shared.calib.lock().unwrap() = cal;
+                        self.swings = 0;
+                        self.go(Step::Ready);
+                        return false;
+                    }
                     *v.shared.calib.lock().unwrap() = cal;
                     self.go(Step::Racket);
                 }
@@ -154,6 +176,7 @@ impl Calibration {
 
         let n = match self.step { Step::Body => 0, Step::Racket => 1, Step::Ready => 2 };
         let title = ["Fique em frente à câmera", "Encoste a raquete no círculo", "Pronto para jogar!"][n];
+        let title = if self.hand && n == 0 { "Fique em frente à câmera (sem raquete)" } else { title };
         ui.text(title, w * 0.5, 64.0 * k, 44.0, 0.5, INK);
         for i in 0..3 {
             let c = if i < n { GREEN } else if i == n { BLUE } else { Color::new(0.7, 0.8, 0.9, 1.0) };
@@ -202,6 +225,7 @@ impl Calibration {
         let foot = match self.step {
             Step::Body => "Esc: voltar",
             Step::Racket => "Use o lado colorido.  Enter: jogar sem a cor  ·  Esc: voltar",
+            Step::Ready if self.hand => "Levante a mão acima da cabeça para começar (ou Enter)",
             Step::Ready => "Levante a raquete acima da cabeça para começar (ou Enter)",
         };
         let big = self.step == Step::Ready;

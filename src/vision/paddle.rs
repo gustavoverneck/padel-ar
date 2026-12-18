@@ -39,6 +39,8 @@ impl Default for Paddle3 {
 
 #[derive(Default)]
 pub struct PaddleEstimator {
+    /// Jogando com a mão: não há face redonda para medir o ângulo.
+    pub hand: bool,
     have: bool,
     ratio: f32,
     /// Direção do achatamento na imagem (y para baixo).
@@ -49,11 +51,20 @@ pub struct PaddleEstimator {
 }
 
 impl PaddleEstimator {
+    /// Mão: face virtual levemente aberta; o movimento decide o resto.
+    const HAND_TILT: f32 = 0.30;
+
     pub fn tilt(&self) -> f32 {
+        if self.hand {
+            return Self::HAND_TILT;
+        }
         let t = if self.have { self.ratio.clamp(-1.0, 1.0).acos() } else { 0.0 };
         if t < MIN_TILT { 0.0 } else { t }
     }
     pub fn axis(&self) -> Vec2 {
+        if self.hand {
+            return Vec2::Y;
+        }
         vec2(self.squash.x, -self.squash.y).normalize_or(Vec2::Y)
     }
 
@@ -61,7 +72,12 @@ impl PaddleEstimator {
     pub fn update(&mut self, o: &RacketObs, scale: f32) -> Paddle3 {
         let speed = o.v.length() / scale.max(0.03);
         if let Some(s) = o.shape {
-            let (major, minor, axis) = s.axes();
+            let (mut major, mut minor, axis) = s.axes();
+            if self.hand {
+                // Mão não é redonda: o tamanho é a média geométrica dos eixos.
+                let g = (major * minor).sqrt();
+                (major, minor) = (g, g);
+            }
             if speed < 2.5 && major > 0.0 {
                 // Parada ou devagar: a forma é confiável.
                 let ratio = (minor / major).clamp(0.15, 1.0);
@@ -87,7 +103,8 @@ impl PaddleEstimator {
         // Distância à câmera pelo tamanho aparente; o que importa é a variação.
         let mut out = Paddle3 { t: o.t, ..Default::default() };
         if self.have && self.diam > 0.005 {
-            let dist = FACE / (self.diam * 2.0 * TAN_HALF);
+            let real = if self.hand { 0.09 } else { FACE };
+            let dist = real / (self.diam * 2.0 * TAN_HALF);
             if let Some((t0, d0)) = self.last.filter(|l| o.t > l.0 && o.t - l.0 < 0.2) {
                 let v = ((d0 - dist) / (o.t - t0) as f32).clamp(-12.0, 12.0);
                 self.forward += (v - self.forward) * 0.5;
@@ -95,10 +112,9 @@ impl PaddleEstimator {
                 self.forward = 0.0;
             }
             self.last = Some((o.t, dist));
-            let tilt = self.ratio.clamp(-1.0, 1.0).acos();
-            let tilt = if tilt < MIN_TILT { 0.0 } else { tilt };
+            let tilt = self.tilt();
             // Achatamento na imagem → eixo no espaço com y para cima.
-            let a = vec2(self.squash.x, -self.squash.y);
+            let a = self.axis();
             let up_v = vec2(o.v.x, -o.v.y) / scale.max(0.03) * 0.5; // m/s
             let along = up_v.dot(a);
             let sign = if up_v.y < -1.2 && a.y.abs() > 0.5 {

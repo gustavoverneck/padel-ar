@@ -77,6 +77,7 @@ enum Act {
     Cam,
     Mouse,
     Sport,
+    Control,
     Singles,
     Level,
     Mode,
@@ -105,6 +106,8 @@ struct Settings {
     auto_lag: bool,
     singles: bool,
     sport: Sport,
+    /// Jogar com a mão em vez da raquete.
+    hand: bool,
 }
 
 /// Reduz a resolução interna se o PC não mantiver a fluidez, e devolve quando sobra.
@@ -305,7 +308,7 @@ async fn main() {
     let ui = Ui::new();
     let mut audio = Audio::new().await;
     let mut scene = Scene::new();
-    let mut set = Settings { level: Level::Normal, mode: MoveMode::Auto, games: 2, right: true, camera: a.camera, lag_ms: 70.0, auto_lag: true, singles: false, sport: Sport::Table };
+    let mut set = Settings { level: Level::Normal, mode: MoveMode::Auto, games: 2, right: true, camera: a.camera, lag_ms: 70.0, auto_lag: true, singles: false, sport: Sport::Table, hand: false };
     let mut quality = Quality { level: a.quality.unwrap_or(0), avg: 0.008, timer: 0.0, target: None, fixed: a.quality.is_some() };
     let seed = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
     let demo = |l, one| Game::new(l, MoveMode::Auto, 9, true, true, one, seed());
@@ -320,7 +323,7 @@ async fn main() {
     let mut mouse_tilt = 0.3f32;
     let mut paddle_est = vision::paddle::PaddleEstimator::default();
     let mut vis: Option<Vision> = None;
-    let mut cal = Calibration::new();
+    let mut cal = Calibration::new(set.hand);
     let mut cam = Preview::default();
     let (mut sel, mut paused, mut show_cam, mut stats, mut full) = (0usize, false, true, a.stats, a.fullscreen);
     let mut mouse_prev = Vec2::ZERO;
@@ -400,6 +403,7 @@ async fn main() {
                     ("Jogar com a webcam", String::new(), Act::Cam),
                     ("Jogar com o mouse", String::new(), Act::Mouse),
                     ("Esporte", if padel { "Padel" } else { "Pingue-pongue" }.into(), Act::Sport),
+                    ("Jogar com", if set.hand { "A mão" } else { "Raquete" }.into(), Act::Control),
                 ];
                 if padel {
                     items.push(("Partida", if set.singles { "1 contra 1" } else { "Duplas" }.into(), Act::Singles));
@@ -409,7 +413,7 @@ async fn main() {
                     items.push(("Movimento", match set.mode { MoveMode::Auto => "Automático", MoveMode::Mixed => "Misto", MoveMode::Free => "Livre" }.into(), Act::Mode));
                 }
                 items.push((if padel { "Games para vencer" } else { "Games de 11 pontos" }, set.games.to_string(), Act::Games));
-                items.push(("Mão da raquete", if set.right { "Direita" } else { "Esquerda" }.into(), Act::Hand));
+                items.push((if set.hand { "Mão que joga" } else { "Mão da raquete" }, if set.right { "Direita" } else { "Esquerda" }.into(), Act::Hand));
                 items.push(("Câmera", set.camera.to_string(), Act::Camera));
                 items.push(("Sair", String::new(), Act::Quit));
                 let n_items = items.len();
@@ -428,7 +432,7 @@ async fn main() {
                 let (x, y) = (50.0 * k, (screen_height() - ph) * 0.5);
                 ui.panel(x, y, pw, ph);
                 ui.text("Padel AR", x + pw * 0.5, y + 72.0 * k, 56.0, 0.5, BLUE);
-                ui.text("jogue com sua raquete de pingue-pongue", x + pw * 0.5, y + 102.0 * k, 19.0, 0.5, SOFT);
+                ui.text("jogue com a raquete ou com a mão", x + pw * 0.5, y + 102.0 * k, 19.0, 0.5, SOFT);
                 let m = Vec2::from(mouse_position());
                 let moved = mouse_delta_position() != Vec2::ZERO;
                 let mut act = enter || is_key_pressed(KeyCode::Right);
@@ -465,6 +469,7 @@ async fn main() {
                             tg = table_demo();
                             g = demo(Level::Normal, set.singles);
                         }
+                        Act::Control => set.hand = !set.hand,
                         Act::Singles => {
                             set.singles = !set.singles;
                             g = demo(Level::Normal, set.singles);
@@ -489,7 +494,7 @@ async fn main() {
                     v.shared.calib.lock().unwrap().right_handed = set.right;
                     vis = Some(v);
                     cam = Preview::default();
-                    cal = Calibration::new();
+                    cal = Calibration::new(set.hand);
                     screen = Screen::Calib;
                 } else if go_mouse {
                     g = Game::new(set.level, set.mode, set.games, set.right, false, set.singles, seed());
@@ -520,6 +525,7 @@ async fn main() {
                     tg.lag = set.lag_ms as f64 / 1000.0;
                     sample_t = vision::now();
                     paddle_est = vision::paddle::PaddleEstimator::default();
+                    paddle_est.hand = set.hand;
                     v.shared.track.lock().unwrap().swings.clear();
                     audio.one(&audio.ok, 0.6);
                     paused = false;

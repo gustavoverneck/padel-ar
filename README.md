@@ -1,7 +1,8 @@
 # Padel AR
 
-Pingue-pongue e padel controlados pelo corpo. No pingue-pongue a raquete na tela é
-a sua: a bola só volta se você realmente encostar nela. A webcam vê você e sua raquete de
+Pingue-pongue e padel controlados pelo corpo, com uma raquete de pingue-pongue ou só
+com a mão. No pingue-pongue a raquete na tela é a sua: a bola só volta se você
+realmente encostar nela. A webcam vê você e sua raquete de
 pingue-pongue, e o jogo vai para o projetor ou a TV. Tudo em Rust, rodando só no
 seu PC: nenhuma imagem é enviada, e só há gravação se você apertar `F9`.
 
@@ -13,6 +14,21 @@ seu PC: nenhuma imagem é enviada, e só há gravação se você apertar `F9`.
 - Lado **colorido** da raquete (vermelho, por exemplo) virado para a câmera. Evite
   camisa ou parede da mesma cor. Se os dois lados forem pretos, cole um papel colorido.
 - Espaço livre em volta, e raquete bem firme na mão.
+
+## Jogar com a mão
+
+No menu, **Jogar com: A mão**. Não precisa de raquete: a raquete virtual fica na sua
+palma. Na calibração, o jogo aprende a cor da sua pele pelo rosto e passa a seguir a
+mão em todos os quadros da câmera. O rosto e a outra mão ficam de fora da busca.
+
+- A mão não tem uma face redonda para medir o ângulo. A face virtual fica levemente
+  aberta (17°), e o movimento decide o resto: escovar para cima fecha a face (topspin),
+  cortar para baixo abre (backspin).
+- O avanço para a mesa é medido pelo tamanho da mão na imagem.
+- A mão na frente do rosto não é seguida pela cor: nesse trecho o jogo usa o pulso.
+- Fundo ou roupa da cor da pele confundem; a calibração avisa. Manga comprida ajuda.
+- Se a pele não puder ser aprendida (luz muito fraca ou branca), o jogo segue o pulso,
+  que é mais lento e menos preciso.
 
 ## Pingue-pongue (padrão)
 
