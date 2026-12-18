@@ -1,8 +1,9 @@
 Baixe `padel-ar.exe` e abra. Não precisa instalar nada.
 
+- O .exe agora é compilado num Windows, com o compilador da Microsoft, e traz nome,
+  versão, ícone e manifesto: o antivírus tende a desconfiar menos.
 - Câmera do pingue-pongue mais alta
 - Avanço da raquete medido com mais precisão e sem leituras falsas por borrão
-- Barra de avanço na tela
 - Jogar com a raquete ou só com a mão
 - Raquete realista: ângulo, avanço e efeito
 

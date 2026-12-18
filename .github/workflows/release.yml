@@ -1,10 +1,11 @@
-# Cria (ou atualiza) a release sempre que um padel-ar.exe novo chega neste branch.
+# Compila o padel-ar.exe num Windows do GitHub, com o compilador da Microsoft (MSVC),
+# e cria ou atualiza a release. Roda quando VERSION ou NOTAS.md mudam neste branch.
 name: Release do Windows
 
 on:
   push:
     branches: [windows]
-    paths: [padel-ar.exe, VERSION, NOTAS.md]
+    paths: [VERSION, NOTAS.md]
   workflow_dispatch:
 
 permissions:
@@ -12,17 +13,32 @@ permissions:
 
 jobs:
   release:
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: release
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          path: code
+      - name: Compila
+        shell: bash
+        working-directory: code
+        run: |
+          rustup toolchain install stable --profile minimal
+          cargo build --release --locked
       - name: Publica a release
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          v="v$(tr -d ' \n' < VERSION)"
+          v="v$(tr -d ' \r\n' < release/VERSION)"
+          cp code/target/release/padel-ar.exe padel-ar.exe
+          cd release
           if gh release view "$v" >/dev/null 2>&1; then
-            gh release upload "$v" padel-ar.exe --clobber
+            gh release upload "$v" ../padel-ar.exe --clobber
             gh release edit "$v" --notes-file NOTAS.md
           else
-            gh release create "$v" padel-ar.exe --target main --title "Padel AR ${v#v}" --notes-file NOTAS.md
+            gh release create "$v" ../padel-ar.exe --target main --title "Padel AR ${v#v}" --notes-file NOTAS.md
           fi
