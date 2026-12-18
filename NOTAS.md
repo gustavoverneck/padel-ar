@@ -1,6 +1,7 @@
 Baixe `padel-ar.exe` e abra. Não precisa instalar nada.
 
-- O .exe agora é compilado num Windows, com o compilador da Microsoft, e traz nome,
+- O .exe agora é compilado num Windows, com o compilador da Microsoft, sem depender de
+  componentes extras, e traz nome,
   versão, ícone e manifesto: o antivírus tende a desconfiar menos.
 - Câmera do pingue-pongue mais alta
 - Avanço da raquete medido com mais precisão e sem leituras falsas por borrão
