@@ -37,6 +37,38 @@ impl Default for Paddle3 {
     }
 }
 
+/// Velocidade de avanço a partir de distâncias medidas (filtro alfa-beta, com limite
+/// físico de ~10 m/s para descartar saltos de medida).
+#[derive(Default)]
+pub struct DepthFilter {
+    last: Option<(f64, f32)>,
+    pub forward: f32,
+}
+
+impl DepthFilter {
+    pub fn update(&mut self, t: f64, dist: f32) -> f32 {
+        match self.last.filter(|l| t > l.0 && t - l.0 < 0.25) {
+            Some((t0, d0)) => {
+                let dt = (t - t0) as f32;
+                let pred = d0 - self.forward * dt;
+                let r = (dist - pred).clamp(-10.0 * dt, 10.0 * dt);
+                self.last = Some((t, pred + 0.9 * r));
+                self.forward = (self.forward - 0.8 * r / dt).clamp(-12.0, 12.0);
+            }
+            None => {
+                self.last = Some((t, dist));
+                self.forward = 0.0;
+            }
+        }
+        self.forward
+    }
+}
+
+/// Distância à câmera de algo com `real` metros que aparece com `size` alturas de imagem.
+pub fn distance(real: f32, size: f32) -> f32 {
+    real / (size.max(1e-4) * 2.0 * TAN_HALF)
+}
+
 #[derive(Default)]
 pub struct PaddleEstimator {
     /// Jogando com a mão: não há face redonda para medir o ângulo.

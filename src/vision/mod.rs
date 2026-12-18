@@ -8,6 +8,7 @@
 
 pub mod camera;
 pub mod filter;
+pub mod hand;
 pub mod pose;
 pub mod paddle;
 pub mod racket;
@@ -103,6 +104,8 @@ pub struct Stats {
     pub track_ms: f32,
     pub pose_ms: f32,
     pub pose_hz: f32,
+    pub hand_ms: f32,
+    pub hand_hz: f32,
 }
 
 #[derive(Default)]
@@ -116,6 +119,9 @@ pub struct Track {
     pub trail: VecDeque<(f64, Vec2)>,
     /// As mesmas medidas, completas (com a forma), para a raquete em 3D.
     pub paddle: VecDeque<RacketObs>,
+    /// Mão em 3D (MediaPipe): a mais recente e as últimas, com o instante de captura.
+    pub hand: Option<hand::HandObs>,
+    pub hands: VecDeque<hand::HandObs>,
     pub frame: Option<Arc<Frame>>,
     pub stats: Stats,
     pub error: Option<String>,
@@ -141,6 +147,8 @@ pub struct Shared {
     pub calib: Mutex<Calib>,
     pub pose_in: Mutex<Option<Arc<Frame>>>,
     pub pose_cv: Condvar,
+    pub hand_in: Mutex<Option<Arc<Frame>>>,
+    pub hand_cv: Condvar,
     pub stop: AtomicBool,
     pub record: Mutex<Option<record::Recorder>>,
 }
@@ -163,6 +171,8 @@ impl Vision {
             calib: Mutex::default(),
             pose_in: Mutex::new(None),
             pose_cv: Condvar::new(),
+            hand_in: Mutex::new(None),
+            hand_cv: Condvar::new(),
             stop: AtomicBool::new(false),
             record: Mutex::new(None),
         });
@@ -184,6 +194,15 @@ impl Vision {
                 }
             })
             .expect("thread da pose");
+        let s = shared.clone();
+        std::thread::Builder::new()
+            .name("mao".into())
+            .spawn(move || {
+                if let Err(e) = hand::run(&s) {
+                    s.track.lock().unwrap().error = Some(format!("IA da mão: {e}"));
+                }
+            })
+            .expect("thread da mão");
         Vision { shared, camera }
     }
 }
@@ -192,6 +211,7 @@ impl Drop for Vision {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Relaxed);
         self.shared.pose_cv.notify_all();
+        self.shared.hand_cv.notify_all();
         // Espera a câmera ser liberada, mas não trava o jogo se o driver travou.
         let t = Instant::now();
         while !self.camera.is_finished() && t.elapsed().as_millis() < 800 {

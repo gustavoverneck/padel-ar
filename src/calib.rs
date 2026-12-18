@@ -200,6 +200,9 @@ impl Calibration {
         }
         cam.draw(x, y, pw, ph);
         let at = |p: Vec2| (x + p.x * ph, y + p.y * ph);
+        if let Some(o) = v.shared.track.lock().unwrap().hand.filter(|o| vision::now() - o.t < 0.3) {
+            draw_hand(&o, x, y, ph, k);
+        }
         if let Some(b) = &body {
             draw_skeleton(b, x, y, ph, k);
             if self.step == Step::Racket {
@@ -263,6 +266,23 @@ fn shirt_color(f: &Frame, b: &Body) -> [u8; 3] {
     let a = s.map(|v| v as f32 / n as f32);
     let k = (190.0 / a.iter().fold(1.0f32, |m, v| m.max(*v))).clamp(1.0, 2.2);
     a.map(|v| (v * k).min(255.0) as u8)
+}
+
+/// Esqueleto da mão (21 pontos do MediaPipe) sobre a imagem da câmera.
+pub fn draw_hand(o: &vision::hand::HandObs, x: f32, y: f32, ph: f32, k: f32) {
+    const BONES: [(usize, usize); 20] = [
+        (0, 1), (1, 2), (2, 3), (3, 4), (0, 5), (5, 6), (6, 7), (7, 8), (5, 9), (9, 10),
+        (10, 11), (11, 12), (9, 13), (13, 14), (14, 15), (15, 16), (13, 17), (0, 17), (17, 18), (18, 19),
+    ];
+    let at = |i: usize| (x + o.pts[i].x * ph, y + o.pts[i].y * ph);
+    for (a, b) in BONES.iter().chain([(19, 20)].iter()) {
+        let (p, q) = (at(*a), at(*b));
+        draw_line(p.0, p.1, q.0, q.1, 2.0 * k, Color::new(0.3, 1.0, 0.5, 0.9));
+    }
+    for i in 0..21 {
+        let p = at(i);
+        draw_circle(p.0, p.1, 2.5 * k, Color::new(1.0, 0.35, 0.3, 1.0));
+    }
 }
 
 pub fn draw_skeleton(b: &Body, x: f32, y: f32, ph: f32, k: f32) {

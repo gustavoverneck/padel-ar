@@ -71,8 +71,9 @@ pub fn run(s: &Shared, src: Source) -> Result<(), String> {
                         let t = clock.captured(now(), b.capture_timestamp().map(|d| d.as_secs_f64()));
                         fails = 0;
                         let r: Resolution = b.resolution();
-                        if let Some(f) = shrink(b.source_frame_format(), b.buffer(), r.width() as usize, r.height() as usize, t) {
-                            p.feed(s, f);
+                        let fr = shrink_many(b.source_frame_format(), b.buffer(), r.width() as usize, r.height() as usize, t, &[H, HAND_H]);
+                        if let Some([lo, hi]) = fr.map(|v| <[Frame; 2]>::try_from(v).ok()).flatten() {
+                            p.feed(s, lo, Some(hi));
                         }
                     }
                     Err(e) => {
@@ -96,8 +97,9 @@ pub fn run(s: &Shared, src: Source) -> Result<(), String> {
                     if s.stop.load(Ordering::Relaxed) {
                         return Ok(());
                     }
-                    if let Some(f) = shrink(FrameFormat::MJPEG, jpg, 0, 0, now()) {
-                        p.feed(s, f);
+                    let fr = shrink_many(FrameFormat::MJPEG, jpg, 0, 0, now(), &[H, HAND_H]);
+                    if let Some([lo, hi]) = fr.map(|v| <[Frame; 2]>::try_from(v).ok()).flatten() {
+                        p.feed(s, lo, Some(hi));
                     }
                 }
                 std::thread::sleep(Duration::from_millis(33));
@@ -142,11 +144,13 @@ struct Pipeline {
 }
 
 impl Pipeline {
-    fn feed(&mut self, s: &Shared, f: Frame) {
+    fn feed(&mut self, s: &Shared, f: Frame, hi: Option<Frame>) {
         let f = Arc::new(f);
-        // Entrega à pose sem esperar; se ela estiver ocupada, o quadro velho é trocado.
+        // Entrega à pose e à mão sem esperar; se estiverem ocupadas, o quadro velho é trocado.
         *s.pose_in.lock().unwrap() = Some(f.clone());
         s.pose_cv.notify_one();
+        *s.hand_in.lock().unwrap() = Some(hi.map(Arc::new).unwrap_or_else(|| f.clone()));
+        s.hand_cv.notify_one();
 
         let cal = *s.calib.lock().unwrap();
         let body = s.track.lock().unwrap().body;
@@ -201,7 +205,16 @@ fn yuv(y: i32, u: i32, v: i32) -> [u8; 3] {
 }
 
 /// Converte para RGB pequeno e espelhado num passo só.
+#[allow(dead_code)] // usado nos testes e na leitura de gravações
 pub fn shrink(fmt: FrameFormat, buf: &[u8], w: usize, h: usize, t: f64) -> Option<Frame> {
+    shrink_many(fmt, buf, w, h, t, &[H]).map(|mut v| v.remove(0))
+}
+
+/// Altura da imagem para a IA da mão: a mão é pequena e precisa de mais detalhe.
+pub const HAND_H: usize = 480;
+
+/// Decodifica uma vez e devolve uma imagem para cada altura pedida.
+pub fn shrink_many(fmt: FrameFormat, buf: &[u8], w: usize, h: usize, t: f64, heights: &[usize]) -> Option<Vec<Frame>> {
     let decoded;
     let (buf, w, h, fmt) = if fmt == FrameFormat::MJPEG {
         let opt = DecoderOptions::new_fast().jpeg_set_out_colorspace(ColorSpace::RGB);
@@ -221,7 +234,10 @@ pub fn shrink(fmt: FrameFormat, buf: &[u8], w: usize, h: usize, t: f64) -> Optio
     if w < 32 || h < 32 || buf.len() < need {
         return None;
     }
-    let oh = H.min(h);
+    Some(heights.iter().map(|&oh| resample(buf, w, h, fmt, oh.min(h), t)).collect())
+}
+
+fn resample(buf: &[u8], w: usize, h: usize, fmt: FrameFormat, oh: usize, t: f64) -> Frame {
     let ow = (w * oh / h).max(16);
     let mut rgb = vec![0u8; ow * oh * 3];
     for y in 0..oh {
@@ -254,7 +270,7 @@ pub fn shrink(fmt: FrameFormat, buf: &[u8], w: usize, h: usize, t: f64) -> Optio
             rgb[o..o + 3].copy_from_slice(&c);
         }
     }
-    Some(Frame { w: ow, h: oh, rgb, t })
+    Frame { w: ow, h: oh, rgb, t }
 }
 
 #[cfg(test)]
