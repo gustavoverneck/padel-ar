@@ -47,7 +47,7 @@ flutuar). O que a webcam mede da sua raquete:
 | Medida | Como |
 |---|---|
 | Inclinação da face | a borracha redonda vira elipse quando inclinada |
-| Avanço em direção à mesa | a raquete cresce na imagem ao se aproximar da câmera |
+| Avanço em direção à mesa | a raquete cresce na imagem ao se aproximar da câmera (medida com borda suave, abaixo do pixel) |
 | Velocidade para os lados e para cima/baixo | trajetória da raquete na imagem |
 | Velocidade no instante do contato | velocidade e aceleração das últimas medidas |
 
@@ -57,11 +57,18 @@ O que funciona, como na vida real:
 - **Ataque:** escove a bola para cima com a face quase reta. Dá topspin.
 - **Face muito aberta com golpe forte:** a bola sai por cima da mesa.
 
+**Avanço:** a barra "avanço", à direita, mostra o que a câmera está vendo, e a raquete
+na tela se projeta para a mesa quando você avança. O avanço é medido pelo tamanho da
+raquete na imagem, com precisão de ~1% do diâmetro. Movimentos rápidos para os lados
+borram a raquete; nesses quadros o tamanho não é usado, para não virar avanço falso. Um
+golpe para a frente quase não anda na imagem e continua medido. Com a mão, o
+encurtamento do braço também entra no cálculo.
+
 **Limites de uma câmera só:**
 - Ela não distingue face aberta de fechada no mesmo ângulo. O jogo decide pelo
   movimento: escovar para cima fecha a face (topspin), cortar para baixo abre
   (backspin), bater para baixo com a bola alta fecha (smash). Nos outros casos, abre.
-- Inclinações pequenas, abaixo de ~10°, ficam no ruído e contam como face reta.
+- Inclinações pequenas, abaixo de ~15°, ficam no ruído e contam como face reta.
 - Use o lado colorido da raquete virado para a câmera.
 
 **Ajuda da dificuldade:** uma bola que sairia da mesa por pouco é puxada para dentro.
