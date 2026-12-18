@@ -31,6 +31,21 @@ pontos batem com o MediaPipe do Google com diferença de até 2 px.
 **Com a raquete:** a cor dá a posição; a mão dá o ângulo da face, porque a raquete fica
 paralela à palma. Assim o jogo sabe se a face está aberta ou fechada.
 
+## Profundidade: quanto o braço vai à frente
+
+O jogo monta o braço em 3D a partir do ombro, do cotovelo e do punho. Na imagem, cada
+osso aparece encurtado quando entra ou sai da tela; como o tamanho dos ossos é
+aprendido (quando você abre o braço de lado), o encurtamento diz a profundidade. O
+tamanho da mão na imagem decide se o braço vai para a frente ou para trás. A rotação
+do corpo vem da largura dos ombros e do lado para onde o nariz aponta, e o avanço é
+medido na direção para onde o seu corpo olha, não na direção da câmera. Por isso a
+câmera pode ficar de lado.
+
+- Abra o braço de lado uma vez no começo: o jogo aprende o tamanho do seu braço.
+- A raquete na tela fica na profundidade medida. A sombra dela mostra onde ela está;
+  quando a bola chega na mesma profundidade, um traço amarelo liga as duas.
+- Com a câmera bem mais alta que você e a mão fora de vista, a profundidade erra mais.
+
 ## Jogar com a mão
 
 No menu, **Jogar com: A mão**. Não precisa de raquete: a sua mão é a raquete. A face
